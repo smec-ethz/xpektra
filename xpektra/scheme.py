@@ -336,15 +336,30 @@ class Scheme(ABC):
             * u_hat
         )
 
+    def _check_extended_real_input(self, u: Array) -> None:
+        if (
+            self.space.non_periodic_axes
+            and u.shape[: self.dim] == self.space.node_shape
+            and self.space.node_shape != self.space.extended_shape
+        ):
+            raise ValueError(
+                f"{type(self).__name__} requires the extended domain "
+                f"{self.space.extended_shape}, got physical nodal shape "
+                f"{u.shape[: self.dim]}. Pass V.primal_to_extended(u) instead of "
+                "V.primal_to_physical(u)."
+            )
+
     @jax.jit
     def apply_gradient_real(self, u: Array) -> Array:
         """Applies the gradient operator to a real-space node field."""
+        self._check_extended_real_input(u)
         u_hat = self.space.transform.forward(u)
         return self.space.transform.inverse(self.apply_gradient(u_hat)).real
 
     @jax.jit
     def apply_symmetric_gradient_real(self, u: Array) -> Array:
         """Applies the symmetric gradient operator to a real-space node field."""
+        self._check_extended_real_input(u)
         u_hat = self.space.transform.forward(u)
         return self.space.transform.inverse(self.apply_symmetric_gradient(u_hat)).real
 
@@ -357,12 +372,14 @@ class Scheme(ABC):
     @jax.jit
     def apply_interpolation_real(self, u: Array) -> Array:
         """Evaluates a real-space node field at the quadrature points."""
+        self._check_extended_real_input(u)
         u_hat = self.space.transform.forward(u)
         return self.space.transform.inverse(self.apply_interpolation(u_hat)).real
 
     @jax.jit
     def apply_laplacian_real(self, u: Array) -> Array:
         """Applies the Laplacian operator to a real-space node field."""
+        self._check_extended_real_input(u)
         u_hat = self.space.transform.forward(u)
         return self.space.transform.inverse(self.apply_laplacian(u_hat)).real
 
@@ -688,6 +705,37 @@ class FiniteDifferenceScheme(Scheme):
             out_specs=spec,
         )(lhs, rhs)
 
+    def _resolve_real_spatial_shape(
+        self,
+        spatial_shape: tuple[int, ...],
+        pad_width: tuple[tuple[int, int], ...],
+    ) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
+        """Resolves output spatial shape and padding for extended or physical nodal inputs.
+
+        On non-periodic spaces, ``{0, 1}`` stencils (``QuadFull``, ``Tetra2``,
+        ``Quad1R``, ``Hex1R``, ``Forward``) can run directly on the ``N + 1``
+        physical nodal grid (``V.primal_to_physical``) with zero wrap-padding on
+        non-periodic axes, producing physical ``space.shape`` cells and avoiding
+        the ``2N`` mirrored domain.
+        """
+        if (
+            self.space.non_periodic_axes
+            and spatial_shape == self.space.node_shape
+            and spatial_shape != self.space.extended_shape
+        ):
+            eff_pad = list(pad_width)
+            for d in self.space.non_periodic_axes:
+                if pad_width[d] != (0, 1):
+                    raise ValueError(
+                        f"{type(self).__name__} has stencil pad_width={pad_width[d]} "
+                        f"on non-periodic axis {d} (only (0, 1) stencils support "
+                        "physical N+1 nodal input). Pass V.primal_to_extended(u) "
+                        "instead of V.primal_to_physical(u)."
+                    )
+                eff_pad[d] = (0, 0)
+            return self.space.shape, tuple(eff_pad)
+        return spatial_shape, pad_width
+
     @jax.jit
     def apply_gradient_real(self, u: Array) -> Array:
         rank = u.ndim - self.dim
@@ -707,18 +755,21 @@ class FiniteDifferenceScheme(Scheme):
             st for support in self.support_stencils for st in support
         )
         kernel, pad_width = self._build_conv_kernel(flat_stencils, adjoint=False)
+        out_spatial, eff_pad = self._resolve_real_spatial_shape(
+            spatial_shape, pad_width
+        )
         if rank == 0:
             lhs = u[None, ..., None]
-            out = self._conv_periodic(lhs, kernel, pad_width)[0]
-            return out.reshape(spatial_shape + (self.n_quads, self.dim))
+            out = self._conv_periodic(lhs, kernel, eff_pad)[0]
+            return out.reshape(out_spatial + (self.n_quads, self.dim))
 
         c_total = math.prod(tensor_shape)
         u_flat = u.reshape(spatial_shape + (c_total,))
         lhs = jnp.moveaxis(u_flat, -1, 0)[..., None]
-        out = self._conv_periodic(lhs, kernel, pad_width)
-        # out: (c_total, *spatial, n_quads * dim) -> (*spatial, n_quads, *tensor, dim)
+        out = self._conv_periodic(lhs, kernel, eff_pad)
+        # out: (c_total, *out_spatial, n_quads * dim) -> (*out_spatial, n_quads, *tensor, dim)
         out = jnp.moveaxis(out, 0, -1).reshape(
-            spatial_shape + (self.n_quads, self.dim) + tensor_shape
+            out_spatial + (self.n_quads, self.dim) + tensor_shape
         )
         return jnp.moveaxis(out, self.dim + 1, -1)
 
@@ -763,16 +814,19 @@ class FiniteDifferenceScheme(Scheme):
         spatial_shape = u.shape[: self.dim]
         tensor_shape = u.shape[self.dim :]
         kernel, pad_width = self._build_conv_kernel(tuple(supports), adjoint=False)
+        out_spatial, eff_pad = self._resolve_real_spatial_shape(
+            spatial_shape, pad_width
+        )
         if rank == 0:
             lhs = u[None, ..., None]
-            return self._conv_periodic(lhs, kernel, pad_width)[0]
+            return self._conv_periodic(lhs, kernel, eff_pad)[0]
 
         c_total = math.prod(tensor_shape)
         u_flat = u.reshape(spatial_shape + (c_total,))
         lhs = jnp.moveaxis(u_flat, -1, 0)[..., None]
-        out = self._conv_periodic(lhs, kernel, pad_width)
+        out = self._conv_periodic(lhs, kernel, eff_pad)
         return jnp.moveaxis(out, 0, -1).reshape(
-            spatial_shape + (self.n_quads,) + tensor_shape
+            out_spatial + (self.n_quads,) + tensor_shape
         )
 
     @jax.jit

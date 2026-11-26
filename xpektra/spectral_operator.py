@@ -222,6 +222,8 @@ class SpectralOperator:
                 bound.apply_defaults()
 
                 values, in_axes = [], []
+                valid_spatial = {self.space.shape, self.space.extended_shape}
+                seen_spatial: tuple[tuple[str, tuple[int, ...]], ...] | list[tuple[str, tuple[int, ...]]] = []
                 for name in names:
                     value = bound.arguments[name]
                     values.append(value)
@@ -232,31 +234,26 @@ class SpectralOperator:
                     extra = value.ndim - space_dim - rank
                     if extra == 0:
                         # Full field on the spatial grid without quadrature axis (e.g. material field).
-                        if (
-                            self.space.shape != self.space.extended_shape
-                            and value.shape[:space_dim] != self.space.extended_shape
-                        ):
+                        if value.shape[:space_dim] not in valid_spatial:
                             raise ValueError(
                                 f"Argument '{name}' passed to {fn.__name__} has spatial shape "
-                                f"{value.shape[:space_dim]}, but operator requires extended shape "
-                                f"{self.space.extended_shape}. For material fields (e.g. lam, mu), "
-                                f"did you forget to call `space.extend_cell_field({name})`?"
+                                f"{value.shape[:space_dim]}, expected physical {self.space.shape} "
+                                f"or extended {self.space.extended_shape}."
                             )
+                        seen_spatial.append((name, value.shape[:space_dim]))
                         in_axes.append(None)
                     elif extra < 0:
                         # Fewer axes than a full field: a uniform constant (such as jnp.asarray(mu0)
                         # or a uniform tensor eps0) that is broadcast across the grid.
                         in_axes.append(None)
                     elif extra == 1 and value.shape[space_dim] == n_quads:
-                        if (
-                            self.space.shape != self.space.extended_shape
-                            and value.shape[:space_dim] != self.space.extended_shape
-                        ):
+                        if value.shape[:space_dim] not in valid_spatial:
                             raise ValueError(
                                 f"Argument '{name}' passed to {fn.__name__} has spatial shape "
-                                f"{value.shape[:space_dim]}, but operator requires extended shape "
-                                f"{self.space.extended_shape}."
+                                f"{value.shape[:space_dim]}, expected physical {self.space.shape} "
+                                f"or extended {self.space.extended_shape}."
                             )
+                        seen_spatial.append((name, value.shape[:space_dim]))
                         in_axes.append(space_dim)
                     else:
                         raise ValueError(
@@ -267,6 +264,15 @@ class SpectralOperator:
                             f"{space_dim} for a centre field. Declare its rank "
                             "in auto_vmap."
                         )
+
+                if len({s for _, s in seen_spatial}) > 1:
+                    details = ", ".join(f"{n}={s}" for n, s in seen_spatial)
+                    raise ValueError(
+                        f"Mixed physical/extended spatial shapes in {fn.__name__} ({details}). "
+                        "Use either physical fields (V.primal_to_physical + physical material "
+                        "fields) or extended fields (V.primal_to_extended + "
+                        "space.extend_cell_field)."
+                    )
 
                 if all(axis is None for axis in in_axes):
                     return fn(*values)
@@ -310,22 +316,17 @@ class SpectralOperator:
                 f"integrate expects a quadrature axis of length {n_quads} at "
                 f"position {space_dim}, got shape {density.shape}."
             )
-        if density.shape[:space_dim] != self.space.extended_shape:
-            if (
-                self.space.shape != self.space.extended_shape
-                and density.shape[:space_dim] == self.space.shape
-            ):
-                raise ValueError(
-                    f"integrate received density with physical spatial shape "
-                    f"{density.shape[:space_dim]} instead of extended shape "
-                    f"{self.space.extended_shape}."
-                )
+        spatial = density.shape[:space_dim]
+        if spatial == self.space.shape:
+            density_phys = density
+        elif spatial == self.space.extended_shape:
+            density_phys = density[self.space.physical_slices]
+        else:
             raise ValueError(
-                f"integrate expects density spatial shape {self.space.extended_shape}, "
-                f"got {density.shape[:space_dim]}."
+                f"integrate expects density spatial shape {self.space.shape} "
+                f"or {self.space.extended_shape}, got {spatial}."
             )
         cell_volume = self.space.cell_volume
-        density_phys = density[self.space.physical_slices]
         return cell_volume * density_phys.mean(axis=space_dim).sum(
             axis=tuple(range(space_dim))
         )
