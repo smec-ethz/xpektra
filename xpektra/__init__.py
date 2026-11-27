@@ -23,6 +23,7 @@ from xpektra.scheme import (
     Hex1RScheme,
     Quad1RScheme,
     QuadFullScheme,
+    StaggeredScheme,
     Tetra2Scheme,
 )
 from xpektra.solution_space import Field, SolutionSpace, State
@@ -70,6 +71,7 @@ __all__ = [
     "SpectralOperator",
     # space / operators
     "SpectralSpace",
+    "StaggeredScheme",
     "State",
     "Tetra2Scheme",
     "adapt_green_preconditioner",

@@ -36,6 +36,7 @@ from xpektra.extension import (
 from xpektra.space import SpectralSpace
 
 type BCType = Literal["periodic", "dirichlet", "neumann"]
+type FieldLocation = Literal["node", "cell", "face"]
 type FacetPair = tuple[BCType, BCType]
 type FaceTMap = dict[str, BCType]
 type FacetBC = BCType | FacetPair | FaceTMap
@@ -43,6 +44,7 @@ type ComponentBC = dict[int, FacetBC]
 type AxisBC = FacetBC | ComponentBC | None
 
 _VALID_BCS = frozenset(get_args(BCType.__value__))
+_VALID_LOCATIONS = frozenset(get_args(FieldLocation.__value__))
 PERIODIC_PAIR: FacetPair = ("periodic", "periodic")
 
 
@@ -103,9 +105,14 @@ class Field:
     y: AxisBC = jax.tree.static(default=None)
     z: AxisBC = jax.tree.static(default=None)
     name: str = jax.tree.static(default="field")
+    location: FieldLocation = jax.tree.static(default="node")
 
     def __post_init__(self):
         """Post-initialization checks for the Field class."""
+        if self.location not in _VALID_LOCATIONS:
+            raise ValueError(
+                f"Invalid field location '{self.location}'. Valid options are: {_VALID_LOCATIONS}."
+            )
         self._check_field_shape()
         self._check_field_bcs()
 
@@ -113,6 +120,15 @@ class Field:
         """Validate boundary conditions and enforce v1 restrictions."""
         # Trigger parsing to validate all axis BCs
         parsed_bcs = self.bcs
+
+        if self.location != "node":
+            for comp_pairs in parsed_bcs.values():
+                for min_bc, max_bc in comp_pairs:
+                    if min_bc != "periodic" or max_bc != "periodic":
+                        raise NotImplementedError(
+                            f"Non-periodic boundary conditions are not yet supported for "
+                            f"location='{self.location}' fields."
+                        )
 
         # v1 Restriction (§6.5): Non-periodic BCs on tensor fields (rank > 1) -> error
         if self.rank > 1:

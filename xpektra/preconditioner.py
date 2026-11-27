@@ -351,9 +351,25 @@ def make_generic_preconditioner(
     scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
     ok = scale > rtol * jnp.max(scale)
 
-    eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
-    K_safe = jnp.where(ok[..., None, None], K_hat, eye)
-    G_hat = jnp.where(ok[..., None, None], linalg.inv(K_safe), 0.0)
+    if nb_comp <= 3:
+        eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
+        K_safe = jnp.where(ok[..., None, None], K_hat, eye)
+        G_inv = linalg.inv(K_safe)
+        finite_ok = ok & jnp.all(jnp.isfinite(G_inv), axis=(-2, -1))
+        G_hat = jnp.where(finite_ok[..., None, None], G_inv, 0.0)
+        # Patch partially rank-deficient modes (e.g. xi=0 in mixed Darcy where q is
+        # invertible and p is null) via pseudoinverse.
+        if not bool(jnp.all(finite_ok | ~ok)):
+            G_pinv = jnp.linalg.pinv(K_hat, rcond=rtol)
+            G_hat = jnp.where(
+                finite_ok[..., None, None],
+                G_hat,
+                jnp.where(ok[..., None, None], G_pinv, 0.0),
+            )
+    else:
+        G_hat = jnp.where(
+            ok[..., None, None], jnp.linalg.pinv(K_hat, rcond=rtol), 0.0
+        )
 
     if dtype is not None:
         real_dtype = jnp.dtype(dtype)

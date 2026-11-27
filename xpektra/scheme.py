@@ -38,6 +38,7 @@ __all__ = [
     "Hex1RScheme",
     "Quad1RScheme",
     "QuadFullScheme",
+    "StaggeredScheme",
     "Tetra2Scheme",
 ]
 
@@ -1188,3 +1189,242 @@ class FourierScheme(Scheme):
                 f"dimensions; got shape {u.shape}"
             )
         return jnp.expand_dims(u, self.dim)
+
+
+class StaggeredScheme(Scheme):
+    """MAC / Virieux / Schneider-Ospald-Kabel staggered face-centered scheme (2D & 3D).
+
+    Vector fields live on cell faces (component ``i`` on ``i``-faces).
+    - ``grad(u)`` / ``sym_grad(u)``: diagonal entries ``(i == j)`` use a forward
+      difference (face -> cell center); off-diagonal entries ``(i != j)`` use a
+      backward difference (face -> 2D corner / 3D ``(i, j)``-edge).
+    - ``div(v)``: for a rank-1 face vector, returns exact face-to-cell divergence
+      ``(*spatial, 1)``; for a rank-2 staggered tensor ``(*spatial, 1, dim, dim)``,
+      returns the exact discrete adjoint of ``grad`` on faces ``(*spatial, dim)``.
+    - ``eval(u)``: component-wise linear midpoint interpolation (face -> cell center).
+    - ``edge_average(field, harmonic=False)``: averages a cell-centered material field
+      onto cell centers (diagonal) and 2D corners / 3D edges (off-diagonal), shape
+      ``(*spatial, dim, dim)``.
+    """
+
+    def is_compatible(self):
+        if self.space.non_periodic_axes:
+            raise NotImplementedError(
+                "StaggeredScheme currently supports periodic domains only."
+            )
+        super().is_compatible()
+
+    def _spacings(self) -> tuple[float, ...]:
+        return tuple(
+            L / n for L, n in zip(self.space.lengths, self.space.shape, strict=True)
+        )
+
+    def compute_gradient_operator(self, wavenumbers_mesh: list[Array]) -> Array:
+        """Forward-difference symbol D^+_j = (exp(i xi_j h_j) - 1) / h_j, shape (*spatial, 1, dim)."""
+        hs = self._spacings()
+        Ds = jnp.stack(
+            [
+                (jnp.exp(iota * xi * h) - 1.0) / h
+                for xi, h in zip(wavenumbers_mesh, hs, strict=True)
+            ],
+            axis=-1,
+        )
+        return Ds[..., None, :]
+
+    def compute_interpolation_operator(self, wavenumbers_mesh: list[Array]) -> Array:
+        """Component-wise midpoint face-to-cell symbol I_j = 0.5 * (1 + exp(i xi_j h_j)), shape (*spatial, 1, dim)."""
+        hs = self._spacings()
+        Is = jnp.stack(
+            [
+                0.5 * (1.0 + jnp.exp(iota * xi * h))
+                for xi, h in zip(wavenumbers_mesh, hs, strict=True)
+            ],
+            axis=-1,
+        )
+        return Is[..., None, :]
+
+    def _stencil_1d(
+        self, arr: Array, axis: int, weights: tuple[float, float], forward: bool
+    ) -> Array:
+        """Applies a 2-tap 1D stencil along ``axis`` via periodic conv (sharding-safe)."""
+        k_shape = tuple(2 if d == axis else 1 for d in range(self.dim))
+        kernel = np.zeros(k_shape + (1, 1), dtype=np.float64)
+        idx0 = (0,) * self.dim + (0, 0)
+        idx1 = tuple(1 if d == axis else 0 for d in range(self.dim)) + (0, 0)
+        kernel[idx0] = weights[0]
+        kernel[idx1] = weights[1]
+        pad_width = tuple(
+            ((0, 1) if forward else (1, 0)) if d == axis else (0, 0)
+            for d in range(self.dim)
+        )
+        out = FiniteDifferenceScheme._conv_periodic(
+            self, arr[None, ..., None], kernel, pad_width
+        )
+        return out[0, ..., 0]
+
+    def _diff_1d(self, arr: Array, axis: int, forward: bool) -> Array:
+        h = self._spacings()[axis]
+        return self._stencil_1d(arr, axis, (-1.0 / h, 1.0 / h), forward=forward)
+
+    def _avg_1d(self, arr: Array, axis: int, forward: bool) -> Array:
+        return self._stencil_1d(arr, axis, (0.5, 0.5), forward=forward)
+
+    @jax.jit
+    def apply_gradient(self, u_hat: Array) -> Array:
+        """Fourier-space staggered gradient of a face vector ``(*spatial, dim)`` -> ``(*spatial, 1, dim, dim)``."""
+        if u_hat.ndim != self.dim + 1 or u_hat.shape[-1] != self.dim:
+            raise ValueError(
+                f"StaggeredScheme.grad expects a face vector of shape (*spatial, {self.dim}), "
+                f"got {u_hat.shape}."
+            )
+        d_fwd = self.gradient_operator
+        d_bwd = -jnp.conj(d_fwd)
+        rows = []
+        for i in range(self.dim):
+            ui = u_hat[..., i][..., None]
+            cols = [
+                ui * (d_fwd[..., j] if i == j else d_bwd[..., j])
+                for j in range(self.dim)
+            ]
+            rows.append(jnp.stack(cols, axis=-1))
+        return jnp.stack(rows, axis=-2)
+
+    @jax.jit
+    def apply_symmetric_gradient(self, u_hat: Array) -> Array:
+        g = self.apply_gradient(u_hat)
+        return 0.5 * (g + jnp.swapaxes(g, -1, -2))
+
+    @jax.jit
+    def apply_divergence(self, v_hat: Array) -> Array:
+        """Fourier-space staggered divergence (rank-1 face -> cell, or rank-2 tensor -> face)."""
+        d_fwd = self.gradient_operator
+        d_bwd = -jnp.conj(d_fwd)
+        if v_hat.ndim == self.dim + 1 and v_hat.shape[-1] == self.dim:
+            return jnp.sum(d_fwd[..., 0, :] * v_hat, axis=-1, keepdims=True)
+        if (
+            v_hat.ndim == self.dim + 3
+            and v_hat.shape[-3] == 1
+            and v_hat.shape[-2:] == (self.dim, self.dim)
+        ):
+            comps = []
+            for i in range(self.dim):
+                acc = d_bwd[..., 0, i] * v_hat[..., 0, i, i]
+                for j in range(self.dim):
+                    if j != i:
+                        acc = acc + d_fwd[..., 0, j] * v_hat[..., 0, i, j]
+                comps.append(acc)
+            return jnp.stack(comps, axis=-1)
+        raise ValueError(
+            f"StaggeredScheme.div expects a face vector (*spatial, {self.dim}) or "
+            f"staggered tensor (*spatial, 1, {self.dim}, {self.dim}), got {v_hat.shape}."
+        )
+
+    @jax.jit
+    def apply_interpolation(self, u_hat: Array) -> Array:
+        """Fourier-space midpoint face-to-cell interpolation ``(*spatial, dim)`` -> ``(*spatial, 1, dim)``."""
+        if u_hat.ndim != self.dim + 1 or u_hat.shape[-1] != self.dim:
+            raise ValueError(
+                f"StaggeredScheme.eval expects a face vector of shape (*spatial, {self.dim}), "
+                f"got {u_hat.shape}."
+            )
+        return self.interpolation_operator * u_hat[..., None, :]
+
+    @jax.jit
+    def apply_laplacian(self, u_hat: Array) -> Array:
+        return self.apply_divergence(self.apply_gradient(u_hat))
+
+    @jax.jit
+    def apply_gradient_real(self, u: Array) -> Array:
+        """Real-space O(N) staggered gradient of a face vector ``(*spatial, dim)`` -> ``(*spatial, 1, dim, dim)``."""
+        if u.ndim != self.dim + 1 or u.shape[-1] != self.dim:
+            raise ValueError(
+                f"StaggeredScheme.grad expects a face vector of shape (*spatial, {self.dim}), "
+                f"got {u.shape}."
+            )
+        rows = []
+        for i in range(self.dim):
+            ui = u[..., i]
+            cols = [
+                self._diff_1d(ui, axis=j, forward=(i == j)) for j in range(self.dim)
+            ]
+            rows.append(jnp.stack(cols, axis=-1))
+        return jnp.stack(rows, axis=-2)[..., None, :, :]
+
+    @jax.jit
+    def apply_symmetric_gradient_real(self, u: Array) -> Array:
+        g = self.apply_gradient_real(u)
+        return 0.5 * (g + jnp.swapaxes(g, -1, -2))
+
+    @jax.jit
+    def apply_divergence_real(self, v: Array) -> Array:
+        """Real-space O(N) staggered divergence (rank-1 face -> cell, or rank-2 tensor -> face)."""
+        if v.ndim == self.dim + 1 and v.shape[-1] == self.dim:
+            acc = self._diff_1d(v[..., 0], axis=0, forward=True)
+            for i in range(1, self.dim):
+                acc = acc + self._diff_1d(v[..., i], axis=i, forward=True)
+            return acc[..., None]
+        if (
+            v.ndim == self.dim + 3
+            and v.shape[-3] == 1
+            and v.shape[-2:] == (self.dim, self.dim)
+        ):
+            comps = []
+            for i in range(self.dim):
+                acc = self._diff_1d(v[..., 0, i, i], axis=i, forward=False)
+                for j in range(self.dim):
+                    if j != i:
+                        acc = acc + self._diff_1d(
+                            v[..., 0, i, j], axis=j, forward=True
+                        )
+                comps.append(acc)
+            return jnp.stack(comps, axis=-1)
+        raise ValueError(
+            f"StaggeredScheme.div expects a face vector (*spatial, {self.dim}) or "
+            f"staggered tensor (*spatial, 1, {self.dim}, {self.dim}), got {v.shape}."
+        )
+
+    @jax.jit
+    def apply_interpolation_real(self, u: Array) -> Array:
+        """Real-space O(N) midpoint face-to-cell interpolation ``(*spatial, dim)`` -> ``(*spatial, 1, dim)``."""
+        if u.ndim != self.dim + 1 or u.shape[-1] != self.dim:
+            raise ValueError(
+                f"StaggeredScheme.eval expects a face vector of shape (*spatial, {self.dim}), "
+                f"got {u.shape}."
+            )
+        comps = [self._avg_1d(u[..., i], axis=i, forward=True) for i in range(self.dim)]
+        return jnp.stack(comps, axis=-1)[..., None, :]
+
+    @jax.jit
+    def apply_laplacian_real(self, u: Array) -> Array:
+        return self.apply_divergence_real(self.apply_gradient_real(u))
+
+    def edge_average(self, field: Array, *, harmonic: bool = False) -> Array:
+        """Averages a cell-centered scalar field onto staggered tensor locations ``(*spatial, dim, dim)``.
+
+        Diagonal entries ``[..., i, i]`` keep the cell-centered value ``field``;
+        off-diagonal entries ``[..., i, j]`` (``i != j``) contain the 4-cell average
+        at the 2D corner / 3D ``(i, j)``-edge.  When ``harmonic=True``, returns the
+        harmonic (Reuss) average ``1 / avg(1 / field)`` on off-diagonal entries.
+        """
+        if field.ndim != self.dim:
+            raise ValueError(
+                f"edge_average expects a cell-centered scalar of shape {self.space.shape}, "
+                f"got {field.shape}."
+            )
+        src = 1.0 / field if harmonic else field
+        edge_vals: dict[tuple[int, int], Array] = {}
+        for i in range(self.dim):
+            for j in range(i + 1, self.dim):
+                avg = self._avg_1d(
+                    self._avg_1d(src, axis=i, forward=False), axis=j, forward=False
+                )
+                edge_vals[(i, j)] = 1.0 / avg if harmonic else avg
+
+        rows = []
+        for i in range(self.dim):
+            cols = [
+                field if i == j else edge_vals[(min(i, j), max(i, j))]
+                for j in range(self.dim)
+            ]
+            rows.append(jnp.stack(cols, axis=-1))
+        return jnp.stack(rows, axis=-2)
