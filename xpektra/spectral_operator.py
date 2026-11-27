@@ -222,8 +222,7 @@ class SpectralOperator:
                 bound.apply_defaults()
 
                 values, in_axes = [], []
-                valid_spatial = {self.space.shape, self.space.extended_shape}
-                seen_spatial: tuple[tuple[str, tuple[int, ...]], ...] | list[tuple[str, tuple[int, ...]]] = []
+                seen_spatial: list[tuple[str, tuple[int, ...]]] = []
                 for name in names:
                     value = bound.arguments[name]
                     values.append(value)
@@ -234,12 +233,6 @@ class SpectralOperator:
                     extra = value.ndim - space_dim - rank
                     if extra == 0:
                         # Full field on the spatial grid without quadrature axis (e.g. material field).
-                        if value.shape[:space_dim] not in valid_spatial:
-                            raise ValueError(
-                                f"Argument '{name}' passed to {fn.__name__} has spatial shape "
-                                f"{value.shape[:space_dim]}, expected physical {self.space.shape} "
-                                f"or extended {self.space.extended_shape}."
-                            )
                         seen_spatial.append((name, value.shape[:space_dim]))
                         in_axes.append(None)
                     elif extra < 0:
@@ -247,12 +240,6 @@ class SpectralOperator:
                         # or a uniform tensor eps0) that is broadcast across the grid.
                         in_axes.append(None)
                     elif extra == 1 and value.shape[space_dim] == n_quads:
-                        if value.shape[:space_dim] not in valid_spatial:
-                            raise ValueError(
-                                f"Argument '{name}' passed to {fn.__name__} has spatial shape "
-                                f"{value.shape[:space_dim]}, expected physical {self.space.shape} "
-                                f"or extended {self.space.extended_shape}."
-                            )
                         seen_spatial.append((name, value.shape[:space_dim]))
                         in_axes.append(space_dim)
                     else:

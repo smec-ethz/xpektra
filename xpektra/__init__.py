@@ -1,3 +1,4 @@
+from xpektra.autodiff import chunked_grad
 from xpektra.boundary import make_boundary_mesh, make_boundary_projection
 from xpektra.preconditioner import (
     AdaptedGreenPreconditioner,
@@ -72,6 +73,7 @@ __all__ = [
     "State",
     "Tetra2Scheme",
     "adapt_green_preconditioner",
+    "chunked_grad",
     "make_boundary_mesh",
     "make_boundary_projection",
     "make_generic_preconditioner",
