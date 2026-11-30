@@ -505,3 +505,20 @@ def test_adapt_preconditioner_quadfull_roller_converges_in_one_step():
     assert rel_res < 1e-12, (
         f"Expected 1-step convergence, got relative residual {rel_res}"
     )
+
+
+def test_generic_preconditioner_float32_matches_float64():
+    """``dtype=jnp.float32`` stores ``complex64`` ``G_hat`` and matches float64."""
+    dim = 2
+    op, space = _operator(Quad1RScheme, dim)
+    K = _isotropic_reference(op, space, dim)
+    V = _solution_space(space, dim)
+
+    M64 = make_generic_preconditioner(K, V)
+    M32 = make_generic_preconditioner(K, V, dtype=jnp.float32)
+
+    assert M32.G_hat.dtype == jnp.complex64
+    np.testing.assert_allclose(M32.G_hat, M64.G_hat, rtol=1e-5, atol=1e-5)
+
+    r = jax.random.normal(jax.random.PRNGKey(5), (N**dim * dim,))
+    np.testing.assert_allclose(M32(r), M64(r), rtol=1e-5, atol=1e-5)

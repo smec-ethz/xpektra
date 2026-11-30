@@ -325,56 +325,88 @@ def make_generic_preconditioner(
     space = solution_space.space
     canonical_shape = solution_space.canonical_shape
     zero_node = (0,) * len(space.extended_shape)
+    complex_dtype = (
+        jnp.result_type(jnp.dtype(dtype), 1j) if dtype is not None else None
+    )
 
-    def _init_field(arr: Array) -> Array:
+    def _reshard(arr: Array) -> Array:
         if sharding is not None:
-            return jax.device_put(arr, sharding)
+            return jax.reshard(arr, sharding)
         return arr
 
-    u_ref = _init_field(jnp.zeros(canonical_shape)).reshape(-1)
-
-    columns = []
-    for i in range(nb_comp):
-        seed_i = _init_field(jnp.zeros(canonical_shape).at[zero_node + (i,)].set(1.0))
+    @jax.jit
+    def _impulse_column(comp_idx: Array) -> Array:
+        u_ref = _reshard(jnp.zeros(canonical_shape)).reshape(-1)
+        seed_i = _reshard(
+            jnp.zeros(canonical_shape).at[zero_node + (comp_idx,)].set(1.0)
+        )
         K_ref_i = jax.jvp(residual_ref_fn, (u_ref,), (seed_i.reshape(-1),))[1]
-        K_ref_i_field = K_ref_i.reshape(canonical_shape)
-        if sharding is not None:
-            K_ref_i_field = jax.reshard(K_ref_i_field, sharding)
-        columns.append(space.transform.forward(K_ref_i_field))
+        K_ref_i_field = _reshard(K_ref_i.reshape(canonical_shape))
+        return space.transform.forward(K_ref_i_field)
 
-    K_hat = jnp.stack(columns, axis=-1)
-
-    # Gate on the *magnitude* of the symbol, not on its determinant.  See the
-    # docstring: a determinant threshold is `rtol**(1/d)` in the eigenvalues, so
-    # the old `rtol=1e-12` behaved like `1e-4` for d=3 and discarded 8 legitimate
-    # modes for Hex1R at N=21.
-    scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
-    ok = scale > rtol * jnp.max(scale)
+    columns = [_impulse_column(jnp.asarray(i)) for i in range(nb_comp)]
 
     if nb_comp <= 3:
-        eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
-        K_safe = jnp.where(ok[..., None, None], K_hat, eye)
-        G_inv = linalg.inv(K_safe)
-        finite_ok = ok & jnp.all(jnp.isfinite(G_inv), axis=(-2, -1))
-        G_hat = jnp.where(finite_ok[..., None, None], G_inv, 0.0)
-        # Patch partially rank-deficient modes (e.g. xi=0 in mixed Darcy where q is
-        # invertible and p is null) via pseudoinverse.
-        if not bool(jnp.all(finite_ok | ~ok)):
+
+        @jax.jit
+        def _invert_fast(*cols: Array) -> tuple[Array, Array]:
+            K_hat = jnp.stack(cols, axis=-1)
+            # Gate on the *magnitude* of the symbol, not on its determinant.  See the
+            # docstring: a determinant threshold is `rtol**(1/d)` in the eigenvalues, so
+            # the old `rtol=1e-12` behaved like `1e-4` for d=3 and discarded 8 legitimate
+            # modes for Hex1R at N=21.
+            scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
+            ok = scale > rtol * jnp.max(scale)
+            eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
+            K_safe = jnp.where(ok[..., None, None], K_hat, eye)
+            G_inv = linalg.inv(K_safe)
+            finite_ok = ok & jnp.all(jnp.isfinite(G_inv), axis=(-2, -1))
+            G_hat = jnp.where(finite_ok[..., None, None], G_inv, 0.0)
+            all_ok = jnp.all(finite_ok | ~ok)
+            if complex_dtype is not None:
+                G_hat = G_hat.astype(complex_dtype)
+            return G_hat, all_ok
+
+        @jax.jit
+        def _patch_pinv(G_hat_in: Array, *cols: Array) -> Array:
+            K_hat = jnp.stack(cols, axis=-1)
+            scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
+            ok = scale > rtol * jnp.max(scale)
+            eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
+            K_safe = jnp.where(ok[..., None, None], K_hat, eye)
+            G_inv = linalg.inv(K_safe)
+            finite_ok = ok & jnp.all(jnp.isfinite(G_inv), axis=(-2, -1))
             G_pinv = jnp.linalg.pinv(K_hat, rcond=rtol)
-            G_hat = jnp.where(
+            if complex_dtype is not None:
+                G_pinv = G_pinv.astype(complex_dtype)
+            return jnp.where(
                 finite_ok[..., None, None],
-                G_hat,
+                G_hat_in,
                 jnp.where(ok[..., None, None], G_pinv, 0.0),
             )
-    else:
-        G_hat = jnp.where(
-            ok[..., None, None], jnp.linalg.pinv(K_hat, rcond=rtol), 0.0
-        )
 
-    if dtype is not None:
-        real_dtype = jnp.dtype(dtype)
-        complex_dtype = jnp.result_type(real_dtype, 1j)
-        G_hat = G_hat.astype(complex_dtype)
+        G_hat, all_ok = _invert_fast(*columns)
+        # Patch partially rank-deficient modes (e.g. xi=0 in mixed Darcy where q is
+        # invertible and p is null) via pseudoinverse.
+        if not bool(all_ok):
+            G_hat = _patch_pinv(G_hat, *columns)
+    else:
+
+        @jax.jit
+        def _invert_pinv(*cols: Array) -> Array:
+            K_hat = jnp.stack(cols, axis=-1)
+            scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
+            ok = scale > rtol * jnp.max(scale)
+            G_hat = jnp.where(
+                ok[..., None, None], jnp.linalg.pinv(K_hat, rcond=rtol), 0.0
+            )
+            if complex_dtype is not None:
+                G_hat = G_hat.astype(complex_dtype)
+            return G_hat
+
+        G_hat = _invert_pinv(*columns)
+
+    del columns
 
     precond = GenericGreenPreconditioner(
         G_hat=G_hat,
