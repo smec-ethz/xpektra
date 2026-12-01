@@ -14,8 +14,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from xpektra.preconditioner import (
+    estimate_diagonal,
     make_generic_preconditioner,
     make_isotropic_preconditioner,
+    make_jacobi_green_preconditioner,
+    make_jacobi_preconditioner,
+    make_lmp_preconditioner,
 )
 from xpektra.scheme import (
     FourierScheme,
@@ -522,3 +526,108 @@ def test_generic_preconditioner_float32_matches_float64():
 
     r = jax.random.normal(jax.random.PRNGKey(5), (N**dim * dim,))
     np.testing.assert_allclose(M32(r), M64(r), rtol=1e-5, atol=1e-5)
+
+
+def test_estimate_diagonal_int_and_tuple():
+    diag_true = jnp.array([[2.0, 5.0], [3.5, 7.0]])
+    d_shaped = estimate_diagonal(lambda v: diag_true * v, diag_true.shape, num_samples=200)
+    d_flat = estimate_diagonal(lambda v: diag_true.reshape(-1) * v, diag_true.size, num_samples=200)
+    np.testing.assert_allclose(d_shaped, diag_true, rtol=0.15)
+    np.testing.assert_allclose(d_flat, diag_true.reshape(-1), rtol=0.15)
+
+
+def test_jacobi_preconditioner_shaped_flat_pytree_and_float32():
+    diag_K = jnp.array([[2.0, -4.0], [0.0, 8.0]])
+    M_jac = make_jacobi_preconditioner(diag_K, eps=1e-12)
+    M_jac32 = make_jacobi_preconditioner(diag_K, eps=1e-12, dtype=jnp.float32)
+
+    r = jnp.array([[4.0, 8.0], [3.0, 16.0]])
+    want = jnp.array([[2.0, 2.0], [3.0 / 1e-12, 2.0]])
+    np.testing.assert_allclose(M_jac(r), want, rtol=1e-12)
+    np.testing.assert_allclose(M_jac(r.reshape(-1)), want.reshape(-1), rtol=1e-12)
+    assert M_jac32(r).dtype == jnp.float64
+    np.testing.assert_allclose(M_jac32(r), want, rtol=1e-6)
+
+    leaves, treedef = jax.tree_util.tree_flatten(M_jac)
+    M_rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
+    np.testing.assert_allclose(M_rebuilt(r), M_jac(r), rtol=1e-12)
+
+
+@pytest.mark.parametrize("non_periodic", [False, True])
+def test_jacobi_green_preconditioner_and_lmp_composition(non_periodic):
+    n = 6
+    if non_periodic:
+        space = SpectralSpace(
+            lengths=(1.0, 1.0),
+            shape=(n, n),
+            non_periodic_axes=("y",),
+            transform=FFTTransform(dim=2),
+        )
+        V = SolutionSpace(space, u=Field(shape=(2,), y="dirichlet"))
+    else:
+        space = SpectralSpace(
+            lengths=(1.0, 1.0),
+            shape=(n, n),
+            transform=FFTTransform(dim=2),
+        )
+        V = SolutionSpace(space, u=Field(shape=(2,)))
+
+    op = SpectralOperator(scheme=QuadFullScheme(space=space), space=space)
+
+    @op.auto_vmap(eps=2)
+    def energy_density(eps, lam, mu):
+        tr = linalg.trace(eps)
+        return 0.5 * lam * tr**2 + mu * linalg.contract("...ij,...ji->...", eps, eps)
+
+    lam_ext = jnp.full(space.extended_shape, 1.0)
+    mu_ext = jnp.full(space.extended_shape, 1.0)
+
+    def energy_ref_ext(u_ext_flat):
+        u_ext = u_ext_flat.reshape(V.canonical_shape)
+        return space.cell_volume * energy_density(op.sym_grad(u_ext), lam_ext, mu_ext).mean(axis=-1).sum()
+
+    G = make_generic_preconditioner(jax.grad(energy_ref_ext), solution_space=V)
+    G32 = make_generic_preconditioner(jax.grad(energy_ref_ext), solution_space=V, dtype=jnp.float32)
+
+    mu_field = jnp.where(jnp.arange(n)[:, None] < n // 2, 1.0, 100.0) * jnp.ones((n, n))
+    lam_field = mu_field
+
+    def total_energy(u):
+        u_in = V.primal_to_physical(u).u if non_periodic else u
+        return op.integrate(energy_density(op.sym_grad(u_in), lam_field, mu_field))
+
+    res = jax.jit(jax.grad(total_energy))
+    u0 = V.zeros()
+    K_fn = jax.jit(lambda v: jax.jvp(res, (u0,), (v,))[1])
+
+    diag_K = estimate_diagonal(K_fn, V.shape, num_samples=20, key=jax.random.PRNGKey(7))
+    M_jg = make_jacobi_green_preconditioner(G, diag_K)
+    M_jg32 = make_jacobi_green_preconditioner(G32, diag_K, dtype=jnp.float32)
+
+    rng = np.random.default_rng(11)
+    x = jnp.asarray(rng.standard_normal(V.shape))
+    y = jnp.asarray(rng.standard_normal(V.shape))
+
+    # Symmetry <x, M^-1 y> == <M^-1 x, y>
+    lhs = float(jnp.sum(x * M_jg(y)))
+    rhs = float(jnp.sum(M_jg(x) * y))
+    np.testing.assert_allclose(lhs, rhs, rtol=1e-11, atol=1e-11)
+
+    # Flat vs shaped consistency
+    np.testing.assert_allclose(M_jg(x.reshape(-1)), M_jg(x).reshape(-1), rtol=1e-12)
+
+    # Float32 dtype preservation & accuracy
+    assert M_jg32(x).dtype == jnp.float64
+    np.testing.assert_allclose(M_jg32(x), M_jg(x), rtol=1e-4, atol=1e-4)
+
+    # Pytree round-trip
+    leaves, treedef = jax.tree_util.tree_flatten(M_jg)
+    M_rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
+    np.testing.assert_allclose(M_rebuilt(x), M_jg(x), rtol=1e-12)
+
+    # Composable inside make_lmp_preconditioner
+    b0 = jnp.ones(V.shape) * 1e-2
+    M_lmp = make_lmp_preconditioner(K_fn, M_jg, b0, m=4, m_w=8, maxiter=16, tol=1e-4)
+    np.testing.assert_allclose(
+        float(jnp.sum(x * M_lmp(y))), float(jnp.sum(M_lmp(x) * y)), rtol=1e-10, atol=1e-10
+    )

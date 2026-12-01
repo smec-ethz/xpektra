@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 
 import jax
 import jax.numpy as jnp
+import jax.random as jr
 from jax import Array
 from jax.sharding import NamedSharding
 from jax.typing import DTypeLike
@@ -34,11 +35,16 @@ __all__ = [
     "GenericGreenPreconditioner",
     "GreenPreconditioner",
     "IsotropicGreenPreconditioner",
+    "JacobiGreenPreconditioner",
+    "JacobiPreconditioner",
     "LMPPreconditioner",
     "SpectralView",
     "adapt_green_preconditioner",
+    "estimate_diagonal",
     "make_generic_preconditioner",
     "make_isotropic_preconditioner",
+    "make_jacobi_green_preconditioner",
+    "make_jacobi_preconditioner",
     "make_lmp_preconditioner",
 ]
 
@@ -734,3 +740,146 @@ def make_lmp_preconditioner(
         else jax.tree_util.Partial(G_fn)
     )
     return LMPPreconditioner(base=base, Z_ritz=Z_ritz, d=d, dtype=dtype)
+
+
+def estimate_diagonal(
+    K_fn: Callable[[Array], Array],
+    shape: int | tuple[int, ...],
+    *,
+    num_samples: int = 50,
+    batch_size: int | None = 1,
+    key: Array | None = None,
+    dtype: DTypeLike = jnp.float64,
+    sharding: NamedSharding | None = None,
+) -> Array:
+    """Estimate ``diag(K)`` using Hutchinson's stochastic trace estimator.
+
+    For Rademacher vectors ``z`` with i.i.d. entries in ``{-1, +1}``,
+    ``E[z * K(z)] = diag(K)``.
+
+    Args:
+        K_fn: Linear tangent operator ``v -> K v``.
+        shape: Flat length (``int``) or field shape (``tuple[int, ...]``).
+        num_samples: Number of Rademacher random vectors to average over.
+        batch_size: Samples evaluated concurrently via ``jax.lax.map``.
+        key: JAX PRNGKey (defaults to ``jr.PRNGKey(0)``).
+        dtype: Probe vector dtype.
+        sharding: Optional ``NamedSharding`` for distributed probe vectors.
+
+    Returns:
+        Estimated diagonal of ``K_fn`` with shape ``arr_shape``.
+    """
+    arr_shape = (shape,) if isinstance(shape, int) else tuple(shape)
+    if key is None:
+        key = jr.PRNGKey(0)
+    keys = jr.split(key, num_samples)
+    rademacher = jnp.array([-1.0, 1.0], dtype=dtype)
+
+    def single_sample(k: Array) -> Array:
+        z = jr.choice(k, rademacher, shape=arr_shape)
+        if sharding is not None:
+            z = jax.reshard(z, sharding)
+        return z * K_fn(z)
+
+    return jnp.mean(jax.lax.map(single_sample, keys, batch_size=batch_size), axis=0)
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, kw_only=True)
+class JacobiPreconditioner:
+    """Diagonal Jacobi preconditioner ``M^-1 r = diag_inv * r``."""
+
+    diag_inv: Array
+    dtype: DTypeLike | None = field(default=None, metadata={"static": True})
+
+    @jax.jit
+    def __call__(self, r: Array) -> Array:
+        is_flat = r.ndim == 1 and self.diag_inv.ndim > 1
+        r_shaped = r.reshape(self.diag_inv.shape) if is_flat else r
+        in_dtype = r_shaped.dtype
+        r_p = r_shaped if self.dtype is None else r_shaped.astype(self.dtype)
+        out = self.diag_inv * r_p
+        if self.dtype is not None:
+            out = out.astype(in_dtype)
+        return out.reshape(-1) if is_flat else out
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, kw_only=True)
+class JacobiGreenPreconditioner:
+    """Two-sided Jacobi-scaled Green preconditioner ``M^-1 r = j_half * base(j_half * r)``."""
+
+    base: Callable[[Array], Array]
+    j_half: Array
+    dtype: DTypeLike | None = field(default=None, metadata={"static": True})
+
+    @jax.jit
+    def __call__(self, r: Array) -> Array:
+        is_flat = r.ndim == 1 and self.j_half.ndim > 1
+        r_shaped = r.reshape(self.j_half.shape) if is_flat else r
+        in_dtype = r_shaped.dtype
+        r_p = r_shaped if self.dtype is None else r_shaped.astype(self.dtype)
+        scaled = self.j_half * r_p
+        base_out = self.base(scaled)
+        if self.dtype is not None:
+            base_out = base_out.astype(self.dtype)
+        out = self.j_half * base_out
+        if self.dtype is not None:
+            out = out.astype(in_dtype)
+        return out.reshape(-1) if is_flat else out
+
+
+def make_jacobi_preconditioner(
+    diag_K: Array,
+    *,
+    eps: float = 1e-12,
+    dtype: DTypeLike | None = None,
+) -> JacobiPreconditioner:
+    """Build a diagonal Jacobi preconditioner ``M^-1 = diag(K)^-1``.
+
+    Args:
+        diag_K: Precomputed diagonal array (flat or shaped).
+        eps: Regularization floor guarding against zero or near-zero entries.
+        dtype: Optional storage/apply dtype (e.g. ``jnp.float32``).
+
+    Returns:
+        A :class:`JacobiPreconditioner` pytree callable.
+    """
+    d = jnp.asarray(diag_K)
+    diag_inv = 1.0 / jnp.maximum(jnp.abs(d), eps)
+    if dtype is not None:
+        diag_inv = diag_inv.astype(dtype)
+    return JacobiPreconditioner(diag_inv=diag_inv, dtype=dtype)
+
+
+def make_jacobi_green_preconditioner(
+    G: Callable[[Array], Array],
+    diag_K: Array,
+    *,
+    eps: float = 1e-12,
+    dtype: DTypeLike | None = None,
+) -> JacobiGreenPreconditioner:
+    """Build two-sided Jacobi-scaled Green preconditioner ``M^-1 = J^{1/2} G J^{1/2}``.
+
+    Here ``J^{1/2} = diag(K)^{-1/2}`` normalizes local spatial contrast in real
+    space while ``G`` inverts the reference differential operator in Fourier space.
+
+    Args:
+        G: Base Green preconditioner callable.
+        diag_K: Precomputed diagonal array (flat or shaped).
+        eps: Regularization floor guarding against zero or near-zero entries.
+        dtype: Optional storage/apply dtype (e.g. ``jnp.float32``).
+
+    Returns:
+        A :class:`JacobiGreenPreconditioner` pytree callable.
+    """
+    d = jnp.asarray(diag_K)
+    j_half = 1.0 / jnp.sqrt(jnp.maximum(jnp.abs(d), eps))
+    if dtype is not None:
+        j_half = j_half.astype(dtype)
+    base = (
+        G
+        if not jax.tree_util.treedef_is_leaf(jax.tree_util.tree_structure(G))
+        else jax.tree_util.Partial(G)
+    )
+    return JacobiGreenPreconditioner(base=base, j_half=j_half, dtype=dtype)
