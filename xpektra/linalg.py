@@ -503,9 +503,15 @@ def det(A: Array) -> Array:
         return A[..., 0, 0]
     if d == 2:
         return A[..., 0, 0] * A[..., 1, 1] - A[..., 0, 1] * A[..., 1, 0]
-    # scalar triple product of the columns
-    a1, a2, a3 = A[..., :, 0], A[..., :, 1], A[..., :, 2]
-    return jnp.sum(a1 * jnp.cross(a2, a3), axis=-1)
+    # Explicit scalar cofactor expansion avoids jnp.cross slice/transpose kernels in AD.
+    a00, a01, a02 = A[..., 0, 0], A[..., 0, 1], A[..., 0, 2]
+    a10, a11, a12 = A[..., 1, 0], A[..., 1, 1], A[..., 1, 2]
+    a20, a21, a22 = A[..., 2, 0], A[..., 2, 1], A[..., 2, 2]
+    return (
+        a00 * (a11 * a22 - a12 * a21)
+        - a01 * (a10 * a22 - a12 * a20)
+        + a02 * (a10 * a21 - a11 * a20)
+    )
 
 
 def inv(A: Array) -> Array:
