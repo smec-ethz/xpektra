@@ -17,7 +17,8 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -26,280 +27,53 @@ from jax import Array
 from jax.sharding import NamedSharding
 from jax.typing import DTypeLike
 
-from xpektra import linalg
+from xpektra.green import (
+    BulkGreenOperator,
+    ResidualFn,
+    SurfaceGreenOperator,
+    _resolve_axis,
+)
 from xpektra.solution_space import SolutionSpace
-from xpektra.space import SpectralSpace
 
 __all__ = [
-    "AdaptedGreenPreconditioner",
-    "GenericGreenPreconditioner",
-    "GreenPreconditioner",
-    "IsotropicGreenPreconditioner",
     "JacobiGreenPreconditioner",
     "JacobiPreconditioner",
     "LMPPreconditioner",
-    "SpectralView",
-    "adapt_green_preconditioner",
+    "SurfaceWoodburyPreconditioner",
     "estimate_diagonal",
     "make_generic_preconditioner",
+    "make_green_preconditioner",
     "make_isotropic_preconditioner",
     "make_jacobi_green_preconditioner",
     "make_jacobi_preconditioner",
     "make_lmp_preconditioner",
+    "make_surface_woodbury_preconditioner",
 ]
 
 
-type ResidualFn = Callable[[Array], Array]
+def make_green_preconditioner(
+    G: BulkGreenOperator,
+    *,
+    dtype: DTypeLike | None = None,
+    sharding: NamedSharding | None = None,
+) -> BulkGreenOperator:
+    """Wrap or cast a :class:`BulkGreenOperator` as a preconditioner.
 
-
-@dataclass(frozen=True, kw_only=True)
-class GreenPreconditioner(ABC):
-    """``M^-1`` as a Fourier symbol, plus the real-space wrapper around it.
-
-    This base declares no dataclass fields of its own, only the two attributes it
-    needs from every subclass.  A non-dataclass base contributes nothing to
-    ``dataclasses.fields``, so each concrete class keeps its own field list --
-    and its own ``@register_dataclass``, since registration is not inherited.
-
-    Args:
-        solution_space: the physical or computational SolutionSpace.
+    Allows building a ``float64`` :class:`BulkGreenOperator` once (e.g. for
+    exact physics or surface Green extraction) and deriving a ``float32`` or
+    sharded preconditioner from it without recomputing the symbol.
     """
-
-    solution_space: SolutionSpace = field(metadata={"static": True})
-    sharding: NamedSharding | None = field(default=None, metadata={"static": True})
-    dtype: DTypeLike | None = field(default=None, metadata={"static": True})
-
-    @property
-    def space(self) -> SpectralSpace:
-        """The underlying SpectralSpace."""
-        return self.solution_space.space
-
-    @property
-    def d(self) -> int:
-        """Total components per node."""
-        return self.solution_space.nb_components
-
-    @abstractmethod
-    def apply_hat(self, r_hat: Array) -> Array:
-        """``z_hat = M^-1_hat r_hat``: the symbol, applied where it lives.
-        Applies the preconditioner to Fourier coefficients of the residual,
-        returning Fourier coefficients of the preconditioned residual.  The shape is
-        ``(*spatial, d)``, complex, and the transform is not involved.
-
-        Args:
-            r_hat: Fourier coefficients of the residual, shape ``(*spatial, d)``,
-                complex.
-        Returns:
-            Fourier coefficients of the preconditioned residual, shape
-                ``(*spatial, d)``, complex.
-
-        """
-
-    @jax.jit
-    def __call__(self, r_in: Array) -> Array:
-        """Applies ``M^-1`` to a residual, returning a preconditioned residual.
-
-        Args:
-            r_in: Flat or shaped residual array, real.
-        Returns:
-            Preconditioned residual, matching input shape, real.
-        """
-        is_flat = r_in.ndim == 1
-        canonical_shape = self.solution_space.canonical_shape
-        r = r_in.reshape(canonical_shape)
-        if getattr(self, "sharding", None) is not None:
-            r = jax.reshard(r, self.sharding)
-        if self.dtype is not None:
-            r = r.astype(self.dtype)
-        r_hat = self.solution_space.space.transform.forward(r)
-        out = self.solution_space.space.transform.inverse(self.apply_hat(r_hat)).real
-        if self.dtype is not None:
-            out = out.astype(r_in.dtype)
-        if is_flat:
-            return out.reshape(-1)
-        if (
-            len(self.solution_space.fields) == 1
-            and next(iter(self.solution_space.fields.values())).shape == ()
-            and r_in.shape == self.solution_space.node_shape
-        ):
-            return out[..., 0]
-        return out
-
-    def in_fourier(self) -> "SpectralView":
-        """This preconditioner as a *callable* on Fourier coefficients.
-
-        Returns:
-            A callable that applies the preconditioner to Fourier coefficients.
-        """
-        return SpectralView(inner=self)
-
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class SpectralView:
-    """A preconditioner rebound so that ``__call__`` is the Fourier-space apply.
-
-    A separate *type* rather than a mode flag on the preconditioner itself.  The
-    two applies differ in shape and dtype -- flat real against ``(*spatial, d)``
-    complex -- so a single entry point covering both could not be honestly named
-    or annotated, and the mismatch that matters fails *silently*: handing an
-    already-transformed ``r_hat`` to the real-space path finds the reshape a
-    no-op, transforms a second time, drops an imaginary part, and returns wrong
-    numbers with no error.  Distinct types cannot be confused that way, and both
-    stay available from a single construction.
-
-    ``inner`` is a data field, so the symbol's arrays remain leaves and survive
-    being stored by a solver.
-    """
-
-    inner: GreenPreconditioner
-
-    @jax.jit
-    def __call__(self, r_hat: Array) -> Array:
-        return self.inner.apply_hat(r_hat)
-
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class GenericGreenPreconditioner(GreenPreconditioner):
-    """``z = M^-1 r`` for a generic reference operator, applied in Fourier space.
-
-    ``G_hat`` is the pointwise inverse of the reference tangent's Fourier symbol,
-    built once by :func:`make_generic_preconditioner`.  It is the only dynamic
-    field, so rebuilding the preconditioner for a new reference state yields a
-    pytree with an unchanged treedef -- new data, no recompile in whatever solver
-    holds it.
-
-    Both operands are *node* fields, ``(*spatial, d)``: there is no quadrature
-    axis anywhere in the preconditioner, because the reference operator maps
-    nodes to nodes.
-
-    Attributes:
-        G_hat: ``inv(K_hat)``, shape ``(*spatial, d, d)``, complex.
-        solution_space: the SolutionSpace supplying grid shape and channels.
-    """
-
-    G_hat: Array
-
-    @jax.jit
-    def apply_hat(self, r_hat: Array) -> Array:
-        """One contraction per mode: the symbol is stored inverted already."""
-        return linalg.contract("...ij,...j->...i", self.G_hat, r_hat)
-
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class IsotropicGreenPreconditioner(GreenPreconditioner):
-    """``z = M^-1 r`` with ``M = D^T C0 D`` for an *isotropic* reference material.
-
-    Matrix free: where :class:`GenericGreenPreconditioner` stores a full
-    ``(d, d)`` complex block per mode, this stores the two real vectors ``g`` and
-    ``h``
-
-    Args:
-        g: ``Re(D_1)``, shape ``(*spatial, d)``.
-        h: ``Im(D_1)``, shape ``(*spatial, d)``.
-        alpha: ``mu0 (|g|^2 + |h|^2)``, already floored at the null modes so
-            ``1/alpha`` stays finite there.
-        ok: ``False`` at the null modes, where the result is zeroed.
-        lam0: first Lame parameter of the reference material, times the voxel
-            volume.
-        mu0: shear modulus of the reference material, times the voxel volume.
-        solution_space: the SolutionSpace supplying grid shape and channels.
-        rtol: relative threshold below which a mode is treated as null.
-    """
-
-    g: Array
-    h: Array
-    alpha: Array
-    ok: Array
-    lam0: Array
-    mu0: Array
-    rtol: float = field(default=1e-12, metadata={"static": True})
-
-    @jax.jit
-    def apply_hat(self, r_hat: Array) -> Array:
-        """``z_hat = (I - G S^-1 G^T) r_hat / alpha`` -- the Woodbury apply."""
-        g, h = self.g, self.h
-        gg = linalg.contract("...i,...i->...", g, g)
-        hh = linalg.contract("...i,...i->...", h, h)
-        gh = linalg.contract("...i,...i->...", g, h)
-
-        # ( alpha/beta I2 + G^T G )^-1 with G = [g, h]
-        a = self.alpha / (self.lam0 + self.mu0)
-        s11, s22, s12 = a + gg, a + hh, gh
-        det = s11 * s22 - s12 * s12
-
-        p = linalg.contract("...i,...i->...", g, r_hat)  # G^T r_hat
-        q = linalg.contract("...i,...i->...", h, r_hat)
-        c1 = (s22 * p - s12 * q) / det
-        c2 = (s11 * q - s12 * p) / det
-
-        z_hat = (r_hat - c1[..., None] * g - c2[..., None] * h) / self.alpha[..., None]
-        return jnp.where(self.ok[..., None], z_hat, 0.0)
-
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class AdaptedGreenPreconditioner:
-    """Adapted physical preconditioner for a SolutionSpace with non-periodic boundary conditions.
-
-    Wraps an extended periodic GreenPreconditioner with boundary masks,
-    weights, extension E, and transpose restriction Eᵀ.
-    """
-
-    G: GreenPreconditioner
-    scale: float = field(metadata={"static": True})
-    is_single_scalar: bool = field(metadata={"static": True})
-
-    @jax.jit
-    def __call__(self, r: Array) -> Array:
-        is_flat = r.ndim == 1
-        if is_flat:
-            r_arr = r.reshape(self.G.solution_space.shape)
-        elif self.is_single_scalar and r.shape == self.G.solution_space.node_shape:
-            r_arr = r[..., None]
-        else:
-            r_arr = r
-
-        # 1. Mask residual
-        r_masked = self.G.solution_space.apply_mask(r_arr)
-
-        # 2. Scale by W⁻¹
-        r_scaled = self.G.solution_space.apply_inv_weights(r_masked)
-
-        # 3. Extend to extended grid (E)
-        r_ext_state = self.G.solution_space.primal_to_extended(r_scaled)
-
-        # 4. Apply Green preconditioner
-        if len(self.G.solution_space.fields) == 1:
-            (r_ext,) = r_ext_state
-            z_ext = self.G(r_ext)
-            z_phys = self.G.solution_space.dual_to_physical(z_ext)
-        else:
-            r_ext_stacked = jnp.concatenate(
-                [
-                    getattr(r_ext_state, name).reshape(
-                        self.G.solution_space.space.extended_shape + (-1,)
-                    )
-                    for name in self.G.solution_space.fields
-                ],
-                axis=-1,
-            )
-            z_ext_stacked = self.G(r_ext_stacked)
-            z_phys = self.G.solution_space.dual_to_physical(z_ext_stacked)
-
-        # 5. Scale by 2^{n_d} W⁻¹
-        z_scaled = self.scale * self.G.solution_space.apply_inv_weights(z_phys)
-
-        # 6. Mask
-        z_out = self.G.solution_space.apply_mask(z_scaled)
-
-        if is_flat:
-            return z_out.reshape(-1)
-        if self.is_single_scalar and r.shape == self.G.solution_space.node_shape:
-            return z_out[..., 0]
-        return z_out
+    if not isinstance(G, BulkGreenOperator):
+        raise TypeError(
+            f"Expected a BulkGreenOperator instance, got {type(G).__name__}."
+        )
+    if dtype is None and sharding is None:
+        return G
+    return replace(
+        G,
+        dtype=G.dtype if dtype is None else dtype,
+        sharding=G.sharding if sharding is None else sharding,
+    )
 
 
 def make_generic_preconditioner(
@@ -308,119 +82,15 @@ def make_generic_preconditioner(
     rtol: float = 1e-12,
     sharding: NamedSharding | None = None,
     dtype: DTypeLike | None = None,
-) -> "GreenPreconditioner | AdaptedGreenPreconditioner":
-    """Builds ``inv(K_hat)`` from ``d`` impulse responses of the reference tangent.
-
-    Args:
-        residual_ref_fn: applies the reference operator to a flat vector of
-            length ``prod(space.shape) * d``.  Must be linear and translation
-            invariant; it need not be self-adjoint.
-        space: the spectral space.
-        d: components per node.
-        rtol: a mode is treated as null when the Frobenius norm of its symbol
-            falls below ``rtol`` times the largest such norm.
-        sharding: optional sharding for parallel distributed environments.
-        solution_space: optional physical SolutionSpace with boundary conditions.
-            When provided, returns an adapted physical preconditioner M(r).
-
-    Returns:
-        The preconditioner (or adapted physical preconditioner if solution_space is provided).
-    """
-
-    nb_comp = solution_space.nb_components
-    space = solution_space.space
-    canonical_shape = solution_space.canonical_shape
-    zero_node = (0,) * len(space.extended_shape)
-    complex_dtype = (
-        jnp.result_type(jnp.dtype(dtype), 1j) if dtype is not None else None
-    )
-
-    def _reshard(arr: Array) -> Array:
-        if sharding is not None:
-            return jax.reshard(arr, sharding)
-        return arr
-
-    @jax.jit
-    def _impulse_column(comp_idx: Array) -> Array:
-        u_ref = _reshard(jnp.zeros(canonical_shape)).reshape(-1)
-        seed_i = _reshard(
-            jnp.zeros(canonical_shape).at[zero_node + (comp_idx,)].set(1.0)
-        )
-        K_ref_i = jax.jvp(residual_ref_fn, (u_ref,), (seed_i.reshape(-1),))[1]
-        K_ref_i_field = _reshard(K_ref_i.reshape(canonical_shape))
-        return space.transform.forward(K_ref_i_field)
-
-    columns = [_impulse_column(jnp.asarray(i)) for i in range(nb_comp)]
-
-    if nb_comp <= 3:
-
-        @jax.jit
-        def _invert_fast(*cols: Array) -> tuple[Array, Array]:
-            K_hat = jnp.stack(cols, axis=-1)
-            # Gate on the *magnitude* of the symbol, not on its determinant.  See the
-            # docstring: a determinant threshold is `rtol**(1/d)` in the eigenvalues, so
-            # the old `rtol=1e-12` behaved like `1e-4` for d=3 and discarded 8 legitimate
-            # modes for Hex1R at N=21.
-            scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
-            ok = scale > rtol * jnp.max(scale)
-            eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
-            K_safe = jnp.where(ok[..., None, None], K_hat, eye)
-            G_inv = linalg.inv(K_safe)
-            finite_ok = ok & jnp.all(jnp.isfinite(G_inv), axis=(-2, -1))
-            G_hat = jnp.where(finite_ok[..., None, None], G_inv, 0.0)
-            all_ok = jnp.all(finite_ok | ~ok)
-            if complex_dtype is not None:
-                G_hat = G_hat.astype(complex_dtype)
-            return G_hat, all_ok
-
-        @jax.jit
-        def _patch_pinv(G_hat_in: Array, *cols: Array) -> Array:
-            K_hat = jnp.stack(cols, axis=-1)
-            scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
-            ok = scale > rtol * jnp.max(scale)
-            eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
-            K_safe = jnp.where(ok[..., None, None], K_hat, eye)
-            G_inv = linalg.inv(K_safe)
-            finite_ok = ok & jnp.all(jnp.isfinite(G_inv), axis=(-2, -1))
-            G_pinv = jnp.linalg.pinv(K_hat, rcond=rtol)
-            if complex_dtype is not None:
-                G_pinv = G_pinv.astype(complex_dtype)
-            return jnp.where(
-                finite_ok[..., None, None],
-                G_hat_in,
-                jnp.where(ok[..., None, None], G_pinv, 0.0),
-            )
-
-        G_hat, all_ok = _invert_fast(*columns)
-        # Patch partially rank-deficient modes (e.g. xi=0 in mixed Darcy where q is
-        # invertible and p is null) via pseudoinverse.
-        if not bool(all_ok):
-            G_hat = _patch_pinv(G_hat, *columns)
-    else:
-
-        @jax.jit
-        def _invert_pinv(*cols: Array) -> Array:
-            K_hat = jnp.stack(cols, axis=-1)
-            scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
-            ok = scale > rtol * jnp.max(scale)
-            G_hat = jnp.where(
-                ok[..., None, None], jnp.linalg.pinv(K_hat, rcond=rtol), 0.0
-            )
-            if complex_dtype is not None:
-                G_hat = G_hat.astype(complex_dtype)
-            return G_hat
-
-        G_hat = _invert_pinv(*columns)
-
-    del columns
-
-    precond = GenericGreenPreconditioner(
-        G_hat=G_hat,
-        solution_space=solution_space,
+) -> BulkGreenOperator:
+    """Build a generic Green preconditioner from ``d`` impulse responses."""
+    return BulkGreenOperator.from_residual(
+        residual_ref_fn,
+        solution_space,
+        rtol=rtol,
         sharding=sharding,
         dtype=dtype,
     )
-    return adapt_green_preconditioner(precond)
 
 
 def make_isotropic_preconditioner(
@@ -429,109 +99,18 @@ def make_isotropic_preconditioner(
     mu0: Array | float,
     solution_space: SolutionSpace,
     rtol: float = 1e-12,
+    sharding: NamedSharding | None = None,
     dtype: DTypeLike | None = None,
-) -> "GreenPreconditioner | AdaptedGreenPreconditioner":
-    """Builds the isotropic Green preconditioner from a scheme's gradient symbol.
-
-    Args:
-        scheme: supplies ``gradient_operator``, ``space`` and ``dim``.
-        lam0: first Lame parameter of the reference material.
-        mu0: shear modulus of the reference material.
-        rtol: relative threshold below which a mode is treated as null.
-        solution_space: optional physical SolutionSpace with boundary conditions.
-            When provided, returns an adapted physical preconditioner M(r).
-
-    Returns:
-        The preconditioner (or adapted physical preconditioner if solution_space is provided).
-    """
-    a1 = scheme.gradient_operator[..., 0, :]
-    g, h = a1.real, a1.imag
-    # ``op.integrate`` carries the voxel volume, so the tangent of an energy is
-    # ``V D^T C0 D``.  Scaling both moduli by V inverts that; the ratio inside
-    # the Woodbury solve is unchanged.
-    cell_volume = scheme.space.cell_volume
-    lam0, mu0 = cell_volume * jnp.asarray(lam0), cell_volume * jnp.asarray(mu0)
-
-    gg = linalg.contract("...i,...i->...", g, g)
-    hh = linalg.contract("...i,...i->...", h, h)
-    alpha = mu0 * (gg + hh)
-
-    # The xi=0 mode is exactly zero, but the Nyquist corner comes out at ~1e-29
-    # rather than 0 -- round-off in the stencil symbol.  An ``alpha > 0`` test
-    # lets it through and 1/alpha then blows up to ~1e28.  The spectral gap is
-    # vast (the next mode is O(10)), so a relative threshold separates them
-    # cleanly.
-    ok = alpha > rtol * jnp.max(alpha)
-
-    alpha = jnp.where(ok, alpha, 1.0)  # keep 1/alpha finite at the null modes
-
-    if dtype is not None:
-        real_dtype = jnp.dtype(dtype)
-        g = g.astype(real_dtype)
-        h = h.astype(real_dtype)
-        alpha = alpha.astype(real_dtype)
-        lam0 = lam0.astype(real_dtype)
-        mu0 = mu0.astype(real_dtype)
-
-    precond = IsotropicGreenPreconditioner(
-        g=g,
-        h=h,
-        alpha=alpha,
-        ok=ok,
-        lam0=lam0,
-        mu0=mu0,
-        solution_space=solution_space,
+) -> BulkGreenOperator:
+    """Build an isotropic elasticity Green preconditioner from a scheme's gradient symbol."""
+    return BulkGreenOperator.from_isotropic(
+        scheme,
+        lam0,
+        mu0,
+        solution_space,
         rtol=rtol,
+        sharding=sharding,
         dtype=dtype,
-    )
-    return adapt_green_preconditioner(precond)
-
-
-def adapt_green_preconditioner(
-    G: GreenPreconditioner,
-) -> "GreenPreconditioner | AdaptedGreenPreconditioner":
-    """Adapt extended-grid GreenPreconditioner to a physical SolutionSpace with boundary conditions.
-
-    Applies the exact symmetric projection:
-        M(r) = mask · 2^{n_d} W⁻¹ Eᵀ G(E W⁻¹ mask · r)
-
-    Args:
-        G (GreenPreconditioner):
-            Preconditioner on the extended periodic grid.
-        solution_space (SolutionSpace): Physical solution space with boundary conditions.
-
-    Returns:
-        GreenPreconditioner | AdaptedGreenPreconditioner:
-            Physical-domain preconditioner mapping residual to search direction.
-    """
-    if not isinstance(G, GreenPreconditioner):
-        raise TypeError(
-            f"Expected a GreenPreconditioner instance, got {type(G).__name__}. "
-            "Only Fourier-space Green preconditioners on the extended grid can be adapted "
-            "to a SolutionSpace."
-        )
-
-    solution_space = G.solution_space
-
-    if not solution_space.space.non_periodic_axes:
-        return G  # No adaptation needed for fully periodic spaces
-
-    if solution_space.space.extended_shape != solution_space.space.extended_shape:
-        raise ValueError(
-            f"Preconditioner grid shape {solution_space.space.extended_shape} does not match "
-            f"SolutionSpace extended grid shape {solution_space.space.extended_shape}."
-        )
-
-    scale = float(2 ** len(solution_space.space.non_periodic_axes))
-    is_single_scalar = (
-        len(solution_space.fields) == 1
-        and next(iter(solution_space.fields.values())).shape == ()
-    )
-
-    return AdaptedGreenPreconditioner(
-        G=G,
-        scale=scale,
-        is_single_scalar=is_single_scalar,
     )
 
 
@@ -883,3 +462,189 @@ def make_jacobi_green_preconditioner(
         else jax.tree_util.Partial(G)
     )
     return JacobiGreenPreconditioner(base=base, j_half=j_half, dtype=dtype)
+
+
+class SurfaceWoodburyPreconditioner:
+    """Surface Woodbury preconditioner ``M_wood^{-1} = M_bulk^{-1} - M_bulk^{-1} B^T D^{1/2} C_sym^{-1} D^{1/2} B M_bulk^{-1}``.
+
+    Assumes the surface energy is pointwise local so that ``D`` is extracted via
+    1 JVP on ``surf_energy_fn`` (clamped ``>= 0``). Supports two capacitance
+    solvers:
+      - ``mode="cg"``: matrix-free inner CG using :meth:`SurfaceGreenOperator.apply`
+        (``O(n_surf)`` memory, zero Cholesky cost).
+      - ``mode="cholesky"``: dense ``C_sym = I + D^{1/2} S D^{1/2}`` Cholesky
+        factorization using :meth:`SurfaceGreenOperator.to_dense`.
+    """
+
+    def __init__(
+        self,
+        M_bulk_inv: BulkGreenOperator,
+        V: SolutionSpace,
+        axis: str | int,
+        side: Literal["min", "max"] = "min",
+        plane_idx: int | None = None,
+        components: tuple[int, ...] | None = None,
+        surface_green: SurfaceGreenOperator | None = None,
+        mode: Literal["cg", "cholesky"] = "cg",
+        cg_tol: float = 1e-7,
+        cg_maxiter: int = 200,
+    ):
+        if mode not in ("cg", "cholesky"):
+            raise ValueError(f"Unknown mode {mode!r}; expected 'cg' or 'cholesky'.")
+        self.M_bulk_inv = M_bulk_inv
+        self.V = V
+        self.ndim = V.space.dim
+        self.ax_idx = _resolve_axis(axis, self.ndim)
+        self.plane_idx = (
+            (0 if side == "min" else V.node_shape[self.ax_idx] - 1)
+            if plane_idx is None
+            else plane_idx
+        )
+        self.components = (
+            tuple(range(V.nb_components)) if components is None else components
+        )
+        self.mode = mode
+        self.cg_tol = cg_tol
+        self.cg_maxiter = cg_maxiter
+        self.S_op = (
+            surface_green
+            if surface_green is not None
+            else SurfaceGreenOperator.from_bulk(
+                M_bulk_inv,
+                axis=self.ax_idx,
+                side=side,
+                plane_idx=self.plane_idx,
+                components=self.components,
+            )
+        )
+
+        face_mask = jnp.zeros(V.shape, dtype=bool)
+        for c in self.components:
+            sl = [slice(None)] * (self.ndim + 1)
+            sl[self.ax_idx] = self.plane_idx
+            sl[-1] = c
+            face_mask = face_mask.at[tuple(sl)].set(True)
+        free_mask = V.apply_mask(jnp.ones(V.shape, dtype=jnp.float64)) > 0.5
+        self.dof_mask = face_mask & free_mask
+        self.dof_coords = jnp.where(self.dof_mask)
+        self.n_surf = int(self.dof_coords[0].shape[0])
+        self.ones_surf = (
+            jnp.zeros(V.shape, dtype=jnp.float64).at[self.dof_coords].set(1.0)
+        )
+
+        if mode == "cholesky":
+            self.S_dense = self.S_op.to_dense()
+            self.diag_idx = jnp.arange(self.n_surf, dtype=jnp.int32)
+        else:
+            self.S_dense = None
+            self.diag_idx = None
+
+    def _extract_face(self, u: Array) -> Array:
+        return jnp.stack(
+            [
+                jnp.take(u[..., c], self.plane_idx, axis=self.ax_idx)
+                for c in self.components
+            ],
+            axis=-1,
+        )
+
+    def _scatter_face(self, u_like: Array, v_face: Array) -> Array:
+        v_masked = jnp.where(self.S_op.free_face, v_face, 0.0)
+        out = jnp.zeros_like(u_like)
+        for i, c in enumerate(self.components):
+            sl = [slice(None)] * (self.ndim + 1)
+            sl[self.ax_idx] = self.plane_idx
+            sl[-1] = c
+            out = out.at[tuple(sl)].set(v_masked[..., i])
+        return out
+
+    def _solve_Csym(self, sqrt_d: Array, rhs: Array) -> Array:
+        def apply_csym(x: Array) -> Array:
+            return x + sqrt_d * self.S_op.apply(sqrt_d * x)
+
+        b_norm2 = jnp.sum(rhs * rhs)
+        tol2 = (self.cg_tol**2) * b_norm2
+
+        def cond(state):
+            _, _, _, rs, it = state
+            return (it < self.cg_maxiter) & (rs > tol2)
+
+        def body(state):
+            x, r, p, rs, it = state
+            Ap = apply_csym(p)
+            denom = jnp.sum(p * Ap)
+            alpha = jnp.where(denom > 0.0, rs / denom, 0.0)
+            x = x + alpha * p
+            r = r - alpha * Ap
+            rsnew = jnp.sum(r * r)
+            beta = jnp.where(rs > 0.0, rsnew / rs, 0.0)
+            p = r + beta * p
+            return (x, r, p, rsnew, it + 1)
+
+        x0 = jnp.zeros_like(rhs)
+        x, _, _, _, _ = jax.lax.while_loop(cond, body, (x0, rhs, rhs, b_norm2, 0))
+        return x
+
+    def factor(
+        self, surf_energy_fn: Callable[[Array], Array], u: Array
+    ) -> Array | tuple[Array, Array]:
+        """Extract lumped surface stiffness ``D`` via 1 JVP and prepare capacitance state."""
+        grad_surf = jax.grad(surf_energy_fn)
+        diag = jax.jvp(grad_surf, (u,), (self.ones_surf,))[1]
+        if self.mode == "cholesky":
+            sqrt_d = jnp.sqrt(jnp.maximum(diag[self.dof_coords], 0.0))
+            C_sym = (
+                (sqrt_d[:, None] * self.S_dense * sqrt_d[None, :])
+                .at[self.diag_idx, self.diag_idx]
+                .add(1.0)
+            )
+            return jnp.linalg.cholesky(C_sym), sqrt_d
+        d_face = jnp.where(self.S_op.free_face, self._extract_face(diag), 0.0)
+        return jnp.sqrt(jnp.maximum(d_face, 0.0))
+
+    def _apply(self, state: Array | tuple[Array, Array], r: Array) -> Array:
+        z0 = self.M_bulk_inv(r)
+        if self.mode == "cholesky":
+            L_sym, sqrt_d = state
+            rhs = sqrt_d * z0[self.dof_coords]
+            mu = jax.scipy.linalg.cho_solve((L_sym, True), rhs)
+            corr_in = jnp.zeros_like(r).at[self.dof_coords].set(sqrt_d * mu)
+        else:
+            sqrt_d = state
+            rhs = sqrt_d * self._extract_face(z0)
+            mu = self._solve_Csym(sqrt_d, rhs)
+            corr_in = self._scatter_face(r, sqrt_d * mu)
+        return z0 - self.M_bulk_inv(corr_in)
+
+    def make_preconditioner(
+        self, state: Array | tuple[Array, Array]
+    ) -> Callable[[Array], Array]:
+        """Return pytree-compatible ``M_wood^{-1}(r)``."""
+        return jax.tree_util.Partial(self._apply, state)
+
+
+def make_surface_woodbury_preconditioner(
+    M_bulk_inv: BulkGreenOperator,
+    V: SolutionSpace,
+    axis: str | int,
+    side: Literal["min", "max"] = "min",
+    plane_idx: int | None = None,
+    components: tuple[int, ...] | None = None,
+    surface_green: SurfaceGreenOperator | None = None,
+    mode: Literal["cg", "cholesky"] = "cg",
+    cg_tol: float = 1e-7,
+    cg_maxiter: int = 200,
+) -> SurfaceWoodburyPreconditioner:
+    """Build a :class:`SurfaceWoodburyPreconditioner` for a bulk + surface problem."""
+    return SurfaceWoodburyPreconditioner(
+        M_bulk_inv=M_bulk_inv,
+        V=V,
+        axis=axis,
+        side=side,
+        plane_idx=plane_idx,
+        components=components,
+        surface_green=surface_green,
+        mode=mode,
+        cg_tol=cg_tol,
+        cg_maxiter=cg_maxiter,
+    )

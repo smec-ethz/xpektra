@@ -35,8 +35,8 @@ from xpektra import (
     Field,
     SolutionSpace,
     SpectralSpace,
-    adapt_green_preconditioner,
     linalg,
+    make_green_preconditioner,
 )
 
 N = 9
@@ -384,17 +384,17 @@ def test_isotropic_symbol_is_the_exact_acoustic_tensor(cls, dim):
 
 
 # ---------------------------------------------------------------------------
-# adapt_green_preconditioner tests
+# make_green_preconditioner tests
 # ---------------------------------------------------------------------------
 
 
-def test_adapt_preconditioner_validation():
-    # Incompatible object: not a GreenPreconditioner
-    with pytest.raises(TypeError, match="Expected a GreenPreconditioner"):
-        adapt_green_preconditioner(lambda x: x)  # type: ignore[arg-type]
+def test_make_green_preconditioner_validation():
+    # Incompatible object: not a BulkGreenOperator
+    with pytest.raises(TypeError, match="Expected a BulkGreenOperator"):
+        make_green_preconditioner(lambda x: x)  # type: ignore[arg-type]
 
 
-def test_adapt_preconditioner_periodic_matches_green():
+def test_make_green_preconditioner_periodic_matches_green():
     space = SpectralSpace(
         lengths=(1.0, 1.0), shape=(9, 9), transform=FFTTransform(dim=2)
     )
@@ -402,7 +402,8 @@ def test_adapt_preconditioner_periodic_matches_green():
     V = SolutionSpace(space, u=Field(shape=(2,)))
 
     G = make_isotropic_preconditioner(scheme, 1.0, 2.0, V)
-    M = adapt_green_preconditioner(G)
+    M = make_green_preconditioner(G)
+    M32 = make_green_preconditioner(G, dtype=jnp.float32)
 
     key = jax.random.PRNGKey(123)
     r = jax.random.normal(key, V.shape)
@@ -411,6 +412,7 @@ def test_adapt_preconditioner_periodic_matches_green():
     z_m = M(r)
     z_g = G(r.reshape(-1)).reshape(V.shape)
     np.testing.assert_allclose(z_m, z_g, atol=1e-14)
+    np.testing.assert_allclose(M32(r), z_g, rtol=1e-6, atol=1e-6)
 
 
 def test_adapt_preconditioner_isotropic_is_left_inverse_on_range():

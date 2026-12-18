@@ -36,6 +36,7 @@ __all__ = [
     "ForwardScheme",
     "FourierScheme",
     "Hex1RScheme",
+    "HexFullScheme",
     "Quad1RScheme",
     "QuadFullScheme",
     "StaggeredScheme",
@@ -1058,6 +1059,60 @@ class Hex1RScheme(FiniteDifferenceScheme):
         ]
 
         return [dx_stencil, dy_stencil, dz_stencil]
+
+
+def hex_values(z1, z2, z3) -> list[tuple[tuple[int, int, int], sp.Expr]]:
+    """Trilinear Q1 interpolation stencils at natural coordinate ``(z1, z2, z3)``."""
+    return [
+        (
+            (c1, c2, c3),
+            (1 + (2 * c1 - 1) * z1)
+            * (1 + (2 * c2 - 1) * z2)
+            * (1 + (2 * c3 - 1) * z3)
+            / 8,
+        )
+        for c1, c2, c3 in itertools.product((0, 1), repeat=3)
+    ]
+
+
+def hex_stencils(z1, z2, z3) -> list[list]:
+    """Trilinear Q1 derivative stencils at natural coordinate ``(z1, z2, z3)``."""
+    h1, h2, h3 = sp.symbols("h_1 h_2 h_3", real=True)
+    dx_stencil, dy_stencil, dz_stencil = [], [], []
+    for c1, c2, c3 in itertools.product((0, 1), repeat=3):
+        s1, s2, s3 = 2 * c1 - 1, 2 * c2 - 1, 2 * c3 - 1
+        dx_stencil.append(((c1, c2, c3), s1 * (1 + s2 * z2) * (1 + s3 * z3) / (4 * h1)))
+        dy_stencil.append(((c1, c2, c3), (1 + s1 * z1) * s2 * (1 + s3 * z3) / (4 * h2)))
+        dz_stencil.append(((c1, c2, c3), (1 + s1 * z1) * (1 + s2 * z2) * s3 / (4 * h3)))
+    return [dx_stencil, dy_stencil, dz_stencil]
+
+
+class HexFullScheme(FiniteDifferenceScheme):
+    """Trilinear Q1 with full 2x2x2 Gauss integration, ``n_quads = 8``.
+
+    Has no Nyquist or sublattice checkerboard degeneracy on either odd or even grids.
+    """
+
+    def is_compatible(self):
+        if self.dim != 3:
+            raise ValueError("HexFull scheme is only compatible with 3D space.")
+        super().is_compatible()
+
+    @property
+    def support_stencils(self):
+        g = 1 / sp.sqrt(3)
+        return tuple(
+            hex_stencils(z1, z2, z3)
+            for z1, z2, z3 in itertools.product((-g, g), repeat=3)
+        )
+
+    @property
+    def support_value_stencils(self):
+        g = 1 / sp.sqrt(3)
+        return tuple(
+            hex_values(z1, z2, z3)
+            for z1, z2, z3 in itertools.product((-g, g), repeat=3)
+        )
 
 
 def tetra_t1_stencils() -> list[list]:

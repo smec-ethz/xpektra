@@ -1,19 +1,19 @@
 from xpektra.autodiff import chunked_grad
 from xpektra.boundary import make_boundary_mesh, make_boundary_projection
+from xpektra.green import BulkGreenOperator, SpectralView, SurfaceGreenOperator
 from xpektra.preconditioner import (
-    AdaptedGreenPreconditioner,
-    GenericGreenPreconditioner,
-    IsotropicGreenPreconditioner,
     JacobiGreenPreconditioner,
     JacobiPreconditioner,
     LMPPreconditioner,
-    adapt_green_preconditioner,
+    SurfaceWoodburyPreconditioner,
     estimate_diagonal,
     make_generic_preconditioner,
+    make_green_preconditioner,
     make_isotropic_preconditioner,
     make_jacobi_green_preconditioner,
     make_jacobi_preconditioner,
     make_lmp_preconditioner,
+    make_surface_woodbury_preconditioner,
 )
 from xpektra.projection_operator import (
     GalerkinProjection,
@@ -26,6 +26,7 @@ from xpektra.scheme import (
     ForwardScheme,
     FourierScheme,
     Hex1RScheme,
+    HexFullScheme,
     Quad1RScheme,
     QuadFullScheme,
     StaggeredScheme,
@@ -46,9 +47,9 @@ from xpektra.transform import (
 
 __all__ = [
     # helpers
-    "AdaptedGreenPreconditioner",
     # scheme
     "BackwardScheme",
+    "BulkGreenOperator",
     "CentralScheme",
     # transform
     "FFTTransform",
@@ -58,9 +59,8 @@ __all__ = [
     "FourierScheme",
     # projection_operator
     "GalerkinProjection",
-    "GenericGreenPreconditioner",
     "Hex1RScheme",
-    "IsotropicGreenPreconditioner",
+    "HexFullScheme",
     "JacobiGreenPreconditioner",
     "JacobiPreconditioner",
     "LMPPreconditioner",
@@ -78,17 +78,21 @@ __all__ = [
     "SpectralOperator",
     # space / operators
     "SpectralSpace",
+    "SpectralView",
     "StaggeredScheme",
     "State",
+    "SurfaceGreenOperator",
+    "SurfaceWoodburyPreconditioner",
     "Tetra2Scheme",
-    "adapt_green_preconditioner",
     "chunked_grad",
     "estimate_diagonal",
     "make_boundary_mesh",
     "make_boundary_projection",
     "make_generic_preconditioner",
+    "make_green_preconditioner",
     "make_isotropic_preconditioner",
     "make_jacobi_green_preconditioner",
     "make_jacobi_preconditioner",
     "make_lmp_preconditioner",
+    "make_surface_woodbury_preconditioner",
 ]

@@ -704,3 +704,56 @@ class SolutionSpace:
             phys_fields[name] = phys_field
 
         return State(**phys_fields)
+
+    def get_channel_bc(self, channel: int, axis: int):
+        """Look up (min_bc, max_bc) for a global channel index along axis.
+        Args:
+            channel: Global channel index across all fields.
+            axis: Spatial axis index (0=x, 1=y, 2=z).
+
+        Returns:
+                A tuple (min_bc, max_bc) representing the boundary conditions for
+                the specified channel and axis.
+        """
+        axis_names = ("x", "y", "z")
+        ax_name = axis_names[axis]
+        offset = 0
+        for field in self.fields.values():
+            if channel < offset + field.n_components:
+                return field.get_bc(ax_name, channel - offset)
+            offset += field.n_components
+        raise IndexError(f"Channel {channel} out of bounds for SolutionSpace")
+
+    def axis_images_1d(self, idx: Array, axis: int, channel: int):
+        """Return list of (extended_index, weight) mirror images along axis
+        for a global channel in the field, used for dual restriction and preconditioning.
+
+        Args:
+            idx: Array of indices along the axis (0..N) for which images are computed.
+            axis: Spatial axis index (0=x, 1=y, 2=z).
+            channel: Global channel index across all fields.
+
+        Returns:
+            List of tuples (extended_index, weight) representing the mirror images of the indices along the
+            specified axis for the given channel. The extended_index is the index in the extended domain,
+            and the weight is the corresponding weight for that image.
+        """
+        N = self.space.shape[axis]
+        L = self.space.extended_shape[axis]
+        if axis not in self.space.non_periodic_axes:
+            return [(idx % L, jnp.ones_like(idx, dtype=jnp.float64))]
+        bc = self.get_channel_bc(channel, axis)
+        kind = get_extension_kind(bc)
+        if kind == "tile":
+            return [
+                (idx % L, jnp.ones_like(idx, dtype=jnp.float64)),
+                ((idx + N) % L, jnp.ones_like(idx, dtype=jnp.float64)),
+            ]
+        s = -1.0 if kind == "odd" else 1.0
+        c = jnp.where(
+            (idx == 0) | (idx == N), 0.5, 1.0
+        )  # Half weight for boundary nodes to avoid double counting
+        return [
+            (idx % L, c),
+            ((-idx) % L, s * c),
+        ]
