@@ -29,6 +29,7 @@ __all__ = [
     "get_extension_kind",
     "mask_1d",
     "weights_1d",
+    "images_1d",
     "extend_1d",
     "restrict_1d",
     "extend_cell_1d",
@@ -104,6 +105,25 @@ def weights_1d(n_nodes: int, bc: FacetPair) -> Array:
         return jnp.full(n_nodes, 2.0).at[-1].set(0.0)
     # Reflections (odd & even): W_0 = 1, W_N = 1, W_k = 2 for 1 <= k < N
     return jnp.full(n_nodes, 2.0).at[0].set(1.0).at[-1].set(1.0)
+
+
+def images_1d(
+    idx: Array, n_cells: int, len_ext: int, kind: ExtensionKind | None
+) -> list[tuple[Array, Array]]:
+    """Return ``(extended_index, weight)`` mirror images along a 1D axis."""
+    if kind is None:
+        return [(idx % len_ext, jnp.ones_like(idx, dtype=jnp.float64))]
+    if kind == "tile":
+        return [
+            (idx % len_ext, jnp.ones_like(idx, dtype=jnp.float64)),
+            ((idx + n_cells) % len_ext, jnp.ones_like(idx, dtype=jnp.float64)),
+        ]
+    s = -1.0 if kind == "odd" else 1.0
+    c = jnp.where((idx == 0) | (idx == n_cells), 0.5, 1.0)
+    return [
+        (idx % len_ext, c),
+        ((-idx) % len_ext, s * c),
+    ]
 
 
 def extend_1d(

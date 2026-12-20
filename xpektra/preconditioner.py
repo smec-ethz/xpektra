@@ -15,7 +15,6 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with xpektra.  If not, see <https://www.gnu.org/licenses/>.
 
-from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -71,6 +70,7 @@ def make_green_preconditioner(
         return G
     return replace(
         G,
+        _symbol=G._symbol if dtype is None else G._symbol.astype(dtype),
         dtype=G.dtype if dtype is None else dtype,
         sharding=G.sharding if sharding is None else sharding,
     )
@@ -165,8 +165,8 @@ def make_lmp_preconditioner(
 
     Uses ``Z_j = G r_j / sqrt(r_j^T G r_j)`` directly in the ``G^-1`` inner
     product, so ``G^{1/2}`` is never needed and it works with any SPD
-    preconditioner (periodic ``GreenPreconditioner``, non-periodic
-    ``AdaptedGreenPreconditioner``, or composite preconditioners). Memory is
+    preconditioner (periodic or non-periodic :class:`BulkGreenOperator`, or
+    composite preconditioners). Memory is
     bounded to ``m_w`` field-shaped vectors on device, preserving spatial sharding.
 
     Args:
@@ -465,15 +465,19 @@ def make_jacobi_green_preconditioner(
 
 
 class SurfaceWoodburyPreconditioner:
-    """Surface Woodbury preconditioner ``M_wood^{-1} = M_bulk^{-1} - M_bulk^{-1} B^T D^{1/2} C_sym^{-1} D^{1/2} B M_bulk^{-1}``.
+    """Surface Woodbury preconditioner ``M_wood^{-1} = M_bulk^{-1} - M_bulk^{-1} B^T (I + K_s S)^{-1} K_s B M_bulk^{-1}``.
 
-    Assumes the surface energy is pointwise local so that ``D`` is extracted via
-    1 JVP on ``surf_energy_fn`` (clamped ``>= 0``). Supports two capacitance
-    solvers:
-      - ``mode="cg"``: matrix-free inner CG using :meth:`SurfaceGreenOperator.apply`
+    Supports three capacitance solvers:
+      - ``mode="cg"``: matrix-free inner CG assuming pointwise local (diagonal)
+        surface stiffness ``D`` extracted via 1 JVP with ``ones_surf``
         (``O(n_surf)`` memory, zero Cholesky cost).
       - ``mode="cholesky"``: dense ``C_sym = I + D^{1/2} S D^{1/2}`` Cholesky
-        factorization using :meth:`SurfaceGreenOperator.to_dense`.
+        factorization for diagonal ``D`` using :meth:`SurfaceGreenOperator.to_dense`.
+      - ``mode="general"``: matrix-free ``S``-inner-product CG for arbitrary
+        non-diagonal symmetric PSD surface tangents ``K_s`` (e.g. membranes,
+        coatings, consistent FEM interfaces), requiring 1 JVP of
+        ``grad(surf_energy_fn)`` and 1 :meth:`SurfaceGreenOperator.apply` per
+        inner iteration.
     """
 
     def __init__(
@@ -485,12 +489,14 @@ class SurfaceWoodburyPreconditioner:
         plane_idx: int | None = None,
         components: tuple[int, ...] | None = None,
         surface_green: SurfaceGreenOperator | None = None,
-        mode: Literal["cg", "cholesky"] = "cg",
+        mode: Literal["cg", "cholesky", "general"] = "cg",
         cg_tol: float = 1e-7,
         cg_maxiter: int = 200,
     ):
-        if mode not in ("cg", "cholesky"):
-            raise ValueError(f"Unknown mode {mode!r}; expected 'cg' or 'cholesky'.")
+        if mode not in ("cg", "cholesky", "general"):
+            raise ValueError(
+                f"Unknown mode {mode!r}; expected 'cg', 'cholesky', or 'general'."
+            )
         self.M_bulk_inv = M_bulk_inv
         self.V = V
         self.ndim = V.space.dim
@@ -518,19 +524,12 @@ class SurfaceWoodburyPreconditioner:
             )
         )
 
-        face_mask = jnp.zeros(V.shape, dtype=bool)
-        for c in self.components:
-            sl = [slice(None)] * (self.ndim + 1)
-            sl[self.ax_idx] = self.plane_idx
-            sl[-1] = c
-            face_mask = face_mask.at[tuple(sl)].set(True)
-        free_mask = V.apply_mask(jnp.ones(V.shape, dtype=jnp.float64)) > 0.5
-        self.dof_mask = face_mask & free_mask
+        self.dof_mask = self._scatter_face(
+            jnp.zeros(V.shape, dtype=bool), self.S_op.free_face
+        )
         self.dof_coords = jnp.where(self.dof_mask)
         self.n_surf = int(self.dof_coords[0].shape[0])
-        self.ones_surf = (
-            jnp.zeros(V.shape, dtype=jnp.float64).at[self.dof_coords].set(1.0)
-        )
+        self.ones_surf = self.dof_mask.astype(jnp.float64)
 
         if mode == "cholesky":
             self.S_dense = self.S_op.to_dense()
@@ -538,6 +537,8 @@ class SurfaceWoodburyPreconditioner:
         else:
             self.S_dense = None
             self.diag_idx = None
+        self._surf_energy_fn = None
+        self._apply_jit = None if mode == "general" else jax.jit(self._apply)
 
     def _extract_face(self, u: Array) -> Array:
         return jnp.stack(
@@ -549,7 +550,9 @@ class SurfaceWoodburyPreconditioner:
         )
 
     def _scatter_face(self, u_like: Array, v_face: Array) -> Array:
-        v_masked = jnp.where(self.S_op.free_face, v_face, 0.0)
+        v_masked = jnp.where(
+            self.S_op.free_face, v_face, jnp.zeros((), dtype=v_face.dtype)
+        )
         out = jnp.zeros_like(u_like)
         for i, c in enumerate(self.components):
             sl = [slice(None)] * (self.ndim + 1)
@@ -562,33 +565,64 @@ class SurfaceWoodburyPreconditioner:
         def apply_csym(x: Array) -> Array:
             return x + sqrt_d * self.S_op.apply(sqrt_d * x)
 
-        b_norm2 = jnp.sum(rhs * rhs)
-        tol2 = (self.cg_tol**2) * b_norm2
-
-        def cond(state):
-            _, _, _, rs, it = state
-            return (it < self.cg_maxiter) & (rs > tol2)
-
-        def body(state):
-            x, r, p, rs, it = state
-            Ap = apply_csym(p)
-            denom = jnp.sum(p * Ap)
-            alpha = jnp.where(denom > 0.0, rs / denom, 0.0)
-            x = x + alpha * p
-            r = r - alpha * Ap
-            rsnew = jnp.sum(r * r)
-            beta = jnp.where(rs > 0.0, rsnew / rs, 0.0)
-            p = r + beta * p
-            return (x, r, p, rsnew, it + 1)
-
-        x0 = jnp.zeros_like(rhs)
-        x, _, _, _, _ = jax.lax.while_loop(cond, body, (x0, rhs, rhs, b_norm2, 0))
+        x, _ = jax.scipy.sparse.linalg.cg(
+            apply_csym, rhs, tol=self.cg_tol, maxiter=self.cg_maxiter
+        )
         return x
+
+    def _make_general_apply(self, grad_surf: Callable[[Array], Array]):
+        def _apply_general(u_at: Array, r: Array) -> Array:
+            def K_s(v_face: Array) -> Array:
+                v_3d = self._scatter_face(u_at, v_face)
+                kv_3d = jax.jvp(grad_surf, (u_at,), (v_3d,))[1]
+                return jnp.where(self.S_op.free_face, self._extract_face(kv_3d), 0.0)
+
+            z0 = self.M_bulk_inv(r)
+            z0_face = jnp.where(self.S_op.free_face, self._extract_face(z0), 0.0)
+            rhs = K_s(z0_face)
+            s0 = self.S_op.apply(rhs)
+            rho0 = jnp.sum(rhs * s0)
+            tol2 = (self.cg_tol**2) * rho0
+
+            def cond(state):
+                _, _, _, _, _, rho, it = state
+                return (it < self.cg_maxiter) & (rho > tol2)
+
+            def body(state):
+                mu, r_s, s_s, p, q, rho, it = state
+                kq = K_s(q)
+                Ap = p + kq
+                t = q + self.S_op.apply(kq)
+                denom = jnp.sum(q * Ap)
+                alpha = jnp.where(denom > 0.0, rho / denom, 0.0)
+                mu = mu + alpha * p
+                r_s = r_s - alpha * Ap
+                s_s = s_s - alpha * t
+                rho_new = jnp.sum(r_s * s_s)
+                beta = jnp.where(rho > 0.0, rho_new / rho, 0.0)
+                p = r_s + beta * p
+                q = s_s + beta * q
+                return (mu, r_s, s_s, p, q, rho_new, it + 1)
+
+            mu0 = jnp.zeros_like(rhs)
+            mu, _, _, _, _, _, _ = jax.lax.while_loop(
+                cond, body, (mu0, rhs, s0, rhs, s0, rho0, 0)
+            )
+            return z0 - self.M_bulk_inv(self._scatter_face(r, mu))
+
+        return _apply_general
 
     def factor(
         self, surf_energy_fn: Callable[[Array], Array], u: Array
     ) -> Array | tuple[Array, Array]:
-        """Extract lumped surface stiffness ``D`` via 1 JVP and prepare capacitance state."""
+        """Prepare capacitance state for ``surf_energy_fn`` linearized at ``u``."""
+        if self.mode == "general":
+            if self._surf_energy_fn is not surf_energy_fn:
+                self._surf_energy_fn = surf_energy_fn
+                self._apply_jit = jax.jit(
+                    self._make_general_apply(jax.grad(surf_energy_fn))
+                )
+            return u
         grad_surf = jax.grad(surf_energy_fn)
         diag = jax.jvp(grad_surf, (u,), (self.ones_surf,))[1]
         if self.mode == "cholesky":
@@ -620,31 +654,7 @@ class SurfaceWoodburyPreconditioner:
         self, state: Array | tuple[Array, Array]
     ) -> Callable[[Array], Array]:
         """Return pytree-compatible ``M_wood^{-1}(r)``."""
-        return jax.tree_util.Partial(self._apply, state)
+        return jax.tree_util.Partial(self._apply_jit, state)
 
 
-def make_surface_woodbury_preconditioner(
-    M_bulk_inv: BulkGreenOperator,
-    V: SolutionSpace,
-    axis: str | int,
-    side: Literal["min", "max"] = "min",
-    plane_idx: int | None = None,
-    components: tuple[int, ...] | None = None,
-    surface_green: SurfaceGreenOperator | None = None,
-    mode: Literal["cg", "cholesky"] = "cg",
-    cg_tol: float = 1e-7,
-    cg_maxiter: int = 200,
-) -> SurfaceWoodburyPreconditioner:
-    """Build a :class:`SurfaceWoodburyPreconditioner` for a bulk + surface problem."""
-    return SurfaceWoodburyPreconditioner(
-        M_bulk_inv=M_bulk_inv,
-        V=V,
-        axis=axis,
-        side=side,
-        plane_idx=plane_idx,
-        components=components,
-        surface_green=surface_green,
-        mode=mode,
-        cg_tol=cg_tol,
-        cg_maxiter=cg_maxiter,
-    )
+make_surface_woodbury_preconditioner = SurfaceWoodburyPreconditioner

@@ -29,6 +29,7 @@ from jax.sharding import PartitionSpec as P
 from xpektra.extension import (
     extend_1d,
     get_extension_kind,
+    images_1d,
     mask_1d,
     restrict_1d,
     weights_1d,
@@ -740,20 +741,9 @@ class SolutionSpace:
         """
         N = self.space.shape[axis]
         L = self.space.extended_shape[axis]
-        if axis not in self.space.non_periodic_axes:
-            return [(idx % L, jnp.ones_like(idx, dtype=jnp.float64))]
-        bc = self.get_channel_bc(channel, axis)
-        kind = get_extension_kind(bc)
-        if kind == "tile":
-            return [
-                (idx % L, jnp.ones_like(idx, dtype=jnp.float64)),
-                ((idx + N) % L, jnp.ones_like(idx, dtype=jnp.float64)),
-            ]
-        s = -1.0 if kind == "odd" else 1.0
-        c = jnp.where(
-            (idx == 0) | (idx == N), 0.5, 1.0
-        )  # Half weight for boundary nodes to avoid double counting
-        return [
-            (idx % L, c),
-            ((-idx) % L, s * c),
-        ]
+        kind = (
+            None
+            if axis not in self.space.non_periodic_axes
+            else get_extension_kind(self.get_channel_bc(channel, axis))
+        )
+        return images_1d(idx, N, L, kind)

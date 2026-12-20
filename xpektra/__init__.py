@@ -1,6 +1,6 @@
 from xpektra.autodiff import chunked_grad
 from xpektra.boundary import make_boundary_mesh, make_boundary_projection
-from xpektra.green import BulkGreenOperator, SpectralView, SurfaceGreenOperator
+from xpektra.green import BulkGreenOperator, SurfaceGreenOperator
 from xpektra.preconditioner import (
     JacobiGreenPreconditioner,
     JacobiPreconditioner,
@@ -78,7 +78,6 @@ __all__ = [
     "SpectralOperator",
     # space / operators
     "SpectralSpace",
-    "SpectralView",
     "StaggeredScheme",
     "State",
     "SurfaceGreenOperator",

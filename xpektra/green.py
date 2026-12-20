@@ -15,8 +15,10 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with xpektra.  If not, see <https://www.gnu.org/licenses/>.
 
+import itertools
+import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 import jax
@@ -26,13 +28,19 @@ from jax.sharding import NamedSharding
 from jax.typing import DTypeLike
 
 from xpektra import linalg
-from xpektra.extension import ExtensionKind, extend_1d, get_extension_kind, restrict_1d
+from xpektra.extension import (
+    ExtensionKind,
+    extend_1d,
+    get_extension_kind,
+    images_1d,
+    restrict_1d,
+    weights_1d,
+)
 from xpektra.solution_space import SolutionSpace
 from xpektra.space import SpectralSpace
 
 __all__ = [
     "BulkGreenOperator",
-    "SpectralView",
     "SurfaceGreenOperator",
 ]
 
@@ -48,26 +56,6 @@ def _resolve_axis(axis: str | int, ndim: int) -> int:
     return ax_idx
 
 
-def _images_1d(
-    idx: Array, n_phys: int, len_ext: int, kind: ExtensionKind | None
-) -> list[tuple[Array, Array]]:
-    """Return (extended_index, weight) mirror images for a 1D tangential axis."""
-    if kind is None:
-        return [(idx % len_ext, jnp.ones_like(idx, dtype=jnp.float64))]
-    n_cells = n_phys - 1
-    if kind == "tile":
-        return [
-            (idx % len_ext, jnp.ones_like(idx, dtype=jnp.float64)),
-            ((idx + n_cells) % len_ext, jnp.ones_like(idx, dtype=jnp.float64)),
-        ]
-    s = -1.0 if kind == "odd" else 1.0
-    c = jnp.where((idx == 0) | (idx == n_cells), 0.5, 1.0)
-    return [
-        (idx % len_ext, c),
-        ((-idx) % len_ext, s * c),
-    ]
-
-
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class _GenericSymbol:
@@ -81,6 +69,10 @@ class _GenericSymbol:
 
     def symbol_column(self, col: int) -> Array:
         return self.G_hat[..., :, col]
+
+    def astype(self, dtype: DTypeLike) -> "_GenericSymbol":
+        complex_dtype = jnp.result_type(jnp.dtype(dtype), 1j)
+        return _GenericSymbol(G_hat=self.G_hat.astype(complex_dtype))
 
 
 @jax.tree_util.register_dataclass
@@ -119,17 +111,17 @@ class _IsotropicSymbol:
         e_col = jnp.zeros(self.g.shape, dtype=self.g.dtype).at[..., col].set(1.0)
         return self.apply_hat(e_col)
 
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class SpectralView:
-    """A ``BulkGreenOperator`` rebound so that ``__call__`` is the Fourier-space apply."""
-
-    inner: "BulkGreenOperator"
-
-    @jax.jit
-    def __call__(self, r_hat: Array) -> Array:
-        return self.inner.apply_hat(r_hat)
+    def astype(self, dtype: DTypeLike) -> "_IsotropicSymbol":
+        real_dtype = jnp.dtype(dtype)
+        return _IsotropicSymbol(
+            g=self.g.astype(real_dtype),
+            h=self.h.astype(real_dtype),
+            alpha=self.alpha.astype(real_dtype),
+            ok=self.ok,
+            lam0=self.lam0.astype(real_dtype),
+            mu0=self.mu0.astype(real_dtype),
+            rtol=self.rtol,
+        )
 
 
 @jax.tree_util.register_dataclass
@@ -177,9 +169,9 @@ class BulkGreenOperator:
         """Return column ``col`` of the extended-grid Fourier symbol, shape ``(*freq, d)``."""
         return self._symbol.symbol_column(col)
 
-    def in_fourier(self) -> SpectralView:
-        """Return a callable applying the Green symbol directly in Fourier space."""
-        return SpectralView(inner=self)
+    def in_fourier(self) -> Callable[[Array], Array]:
+        """Return a pytree callable applying the Green symbol directly in Fourier space."""
+        return jax.tree_util.Partial(type(self._symbol).apply_hat, self._symbol)
 
     def _apply_periodic(self, r_in: Array) -> Array:
         is_flat = r_in.ndim == 1
@@ -284,7 +276,7 @@ class BulkGreenOperator:
         if nb_comp <= 3:
 
             @jax.jit
-            def _invert_fast(*cols: Array) -> tuple[Array, Array]:
+            def _invert_fast(*cols: Array) -> tuple[Array, Array, Array, Array]:
                 K_hat = jnp.stack(cols, axis=-1)
                 scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
                 ok = scale > rtol * jnp.max(scale)
@@ -296,17 +288,13 @@ class BulkGreenOperator:
                 all_ok = jnp.all(finite_ok | ~ok)
                 if complex_dtype is not None:
                     G_hat = G_hat.astype(complex_dtype)
-                return G_hat, all_ok
+                return G_hat, ok, finite_ok, all_ok
 
             @jax.jit
-            def _patch_pinv(G_hat_in: Array, *cols: Array) -> Array:
+            def _patch_pinv(
+                G_hat_in: Array, ok: Array, finite_ok: Array, *cols: Array
+            ) -> Array:
                 K_hat = jnp.stack(cols, axis=-1)
-                scale = jnp.sqrt(jnp.sum(jnp.abs(K_hat) ** 2, axis=(-2, -1)))
-                ok = scale > rtol * jnp.max(scale)
-                eye = jnp.eye(nb_comp, dtype=K_hat.dtype)
-                K_safe = jnp.where(ok[..., None, None], K_hat, eye)
-                G_inv = linalg.inv(K_safe)
-                finite_ok = ok & jnp.all(jnp.isfinite(G_inv), axis=(-2, -1))
                 G_pinv = jnp.linalg.pinv(K_hat, rcond=rtol)
                 if complex_dtype is not None:
                     G_pinv = G_pinv.astype(complex_dtype)
@@ -316,9 +304,10 @@ class BulkGreenOperator:
                     jnp.where(ok[..., None, None], G_pinv, 0.0),
                 )
 
-            G_hat, all_ok = _invert_fast(*columns)
+            G_hat, ok, finite_ok, all_ok = _invert_fast(*columns)
             if not bool(all_ok):
-                G_hat = _patch_pinv(G_hat, *columns)
+                G_hat = _patch_pinv(G_hat, ok, finite_ok, *columns)
+            del ok, finite_ok
         else:
 
             @jax.jit
@@ -363,7 +352,13 @@ class BulkGreenOperator:
         sharding: NamedSharding | None = None,
         dtype: DTypeLike | None = None,
     ) -> "BulkGreenOperator":
-        """Build a matrix-free isotropic elasticity bulk Green operator."""
+        """Build a matrix-free isotropic elasticity bulk Green operator.
+
+        Uses ``scheme.gradient_operator[..., 0, :]`` (quadrature point 0 only),
+        so it is exact for 1-point schemes (``Quad1RScheme``, ``Hex1RScheme``,
+        ``FourierScheme``) and an approximate preconditioner for multi-point
+        schemes (``QuadFullScheme``, ``Tetra2Scheme``, ``HexFullScheme``).
+        """
         a1 = scheme.gradient_operator[..., 0, :]
         g, h = a1.real, a1.imag
         cell_volume = scheme.space.cell_volume
@@ -413,15 +408,7 @@ def _extract_face_metadata(
     ndim = sp.dim
     tan_axes = [d for d in range(ndim) if d != ax_idx]
 
-    face_mask = jnp.zeros(V.shape, dtype=bool)
-    for c in components:
-        sl = [slice(None)] * (ndim + 1)
-        sl[ax_idx] = plane_idx
-        sl[-1] = c
-        face_mask = face_mask.at[tuple(sl)].set(True)
-
     free_mask = V.apply_mask(jnp.ones(V.shape, dtype=jnp.float64)) > 0.5
-    dof_mask = face_mask & free_mask
     w_inv_all = V.apply_inv_weights(jnp.ones(V.shape, dtype=jnp.float64))
 
     free_faces = []
@@ -431,15 +418,17 @@ def _extract_face_metadata(
         sl = [slice(None)] * (ndim + 1)
         sl[ax_idx] = plane_idx
         sl[-1] = c
-        free_faces.append(dof_mask[tuple(sl)])
-        w_inv_faces.append(w_inv_all[tuple(sl)])
-        kinds_c = tuple(
-            None
-            if d not in sp.non_periodic_axes
-            else get_extension_kind(V.get_channel_bc(c, d))
-            for d in tan_axes
+        sl_t = tuple(sl)
+        free_faces.append(free_mask[sl_t])
+        w_inv_faces.append(w_inv_all[sl_t])
+        tan_ext_kinds.append(
+            tuple(
+                None
+                if d not in sp.non_periodic_axes
+                else get_extension_kind(V.get_channel_bc(c, d))
+                for d in tan_axes
+            )
         )
-        tan_ext_kinds.append(kinds_c)
 
     return (
         jnp.stack(free_faces, axis=-1),
@@ -471,6 +460,25 @@ class SurfaceGreenOperator:
         metadata={"static": True}
     )
     components: tuple[int, ...] = field(metadata={"static": True})
+    free_face_src: Array | None = None
+    w_inv_face_src: Array | None = None
+    dtype: DTypeLike | None = field(default=None, metadata={"static": True})
+
+    def astype(self, dtype: DTypeLike) -> "SurfaceGreenOperator":
+        """Cast ``g_hat`` and ``w_inv_face`` (and ``w_inv_face_src``) to ``dtype``."""
+        real_dtype = jnp.dtype(dtype)
+        complex_dtype = jnp.result_type(real_dtype, 1j)
+        return replace(
+            self,
+            g_hat=self.g_hat.astype(complex_dtype),
+            w_inv_face=self.w_inv_face.astype(real_dtype),
+            w_inv_face_src=(
+                None
+                if self.w_inv_face_src is None
+                else self.w_inv_face_src.astype(real_dtype)
+            ),
+            dtype=dtype,
+        )
 
     def _extend_comp(
         self, v_face: Array, kinds: tuple[ExtensionKind | None, ...]
@@ -494,7 +502,13 @@ class SurfaceGreenOperator:
     @jax.jit
     def apply(self, v_face: Array) -> Array:
         """Apply ``S @ v_face`` on ``(*tan_phys_shape, n_comp)`` via tangential FFT."""
-        v_w = jnp.where(self.free_face, self.w_inv_face * v_face, 0.0)
+        in_dtype = v_face.dtype
+        v_in = v_face if self.dtype is None else v_face.astype(self.dtype)
+        free_in = self.free_face if self.free_face_src is None else self.free_face_src
+        w_inv_in = (
+            self.w_inv_face if self.w_inv_face_src is None else self.w_inv_face_src
+        )
+        v_w = jnp.where(free_in, w_inv_in * v_in, 0.0)
         tan_axes = tuple(range(len(self.tan_ext_shape)))
         v_hat = jnp.stack(
             [
@@ -517,7 +531,8 @@ class SurfaceGreenOperator:
             ],
             axis=-1,
         )
-        return jnp.where(self.free_face, self.scale * self.w_inv_face * y_face, 0.0)
+        out = jnp.where(self.free_face, self.scale * self.w_inv_face * y_face, 0.0)
+        return out if self.dtype is None else out.astype(in_dtype)
 
     __call__ = apply
 
@@ -526,79 +541,135 @@ class SurfaceGreenOperator:
         tan_axes = tuple(range(len(self.tan_ext_shape)))
         return jnp.fft.irfftn(self.g_hat, s=self.tan_ext_shape, axes=tan_axes)
 
+    def inverse(self, rtol: float = 1e-12) -> "SurfaceGreenOperator":
+        """Return the Dirichlet-to-Neumann (DtN) operator ``S^+`` mapping ``u -> f``.
+
+        Inverts the tangential Fourier symbol ``g_hat`` pointwise with ``rtol``
+        null-mode projection and adjusts tangential weights and ``scale``. Exact
+        algebraic inverse on ``free_face`` when tangential axes have periodic,
+        pure Neumann, or pure Dirichlet BCs; exact mirror-space inverse for
+        mixed tangential BCs.
+        """
+        g_c = self.g_hat.astype(jnp.complex128)
+        n_comp = g_c.shape[-1]
+        scale_k = jnp.sqrt(jnp.sum(jnp.abs(g_c) ** 2, axis=(-2, -1)))
+        ok = scale_k > rtol * jnp.max(scale_k)
+        if n_comp <= 3:
+            eye = jnp.eye(n_comp, dtype=g_c.dtype)
+            g_safe = jnp.where(ok[..., None, None], g_c, eye)
+            g_inv = linalg.inv(g_safe)
+            finite_ok = ok & jnp.all(jnp.isfinite(g_inv), axis=(-2, -1))
+            g_hat_inv = jnp.where(finite_ok[..., None, None], g_inv, 0.0)
+            if not bool(jnp.all(finite_ok | ~ok)):
+                g_pinv = jnp.linalg.pinv(g_c, rcond=rtol)
+                g_hat_inv = jnp.where(
+                    finite_ok[..., None, None],
+                    g_hat_inv,
+                    jnp.where(ok[..., None, None], g_pinv, 0.0),
+                )
+        else:
+            g_hat_inv = jnp.where(
+                ok[..., None, None], jnp.linalg.pinv(g_c, rcond=rtol), 0.0
+            )
+
+        tan_phys_shape = self.free_face.shape[:-1]
+        n_tan = len(tan_phys_shape)
+        w_tan_list = []
+        for i in range(n_comp):
+            w_i = jnp.ones(tan_phys_shape, dtype=jnp.float64)
+            for k, kind in enumerate(self.tan_ext_kinds[i]):
+                if kind is None:
+                    continue
+                n_k = tan_phys_shape[k]
+                if kind == "tile":
+                    w_1d = jnp.full(n_k, 2.0).at[-1].set(0.0)
+                else:
+                    w_1d = jnp.full(n_k, 2.0).at[0].set(1.0).at[-1].set(1.0)
+                shape_b = [1] * n_tan
+                shape_b[k] = n_k
+                w_i = w_i * w_1d.reshape(shape_b)
+            w_tan_list.append(w_i)
+        w_tan_face = jnp.stack(w_tan_list, axis=-1)
+
+        prod = self.w_inv_face.astype(jnp.float64) * w_tan_face
+        w_inv_face_new = jnp.where(prod > 0.0, 1.0 / prod, 0.0)
+        op = replace(
+            self,
+            g_hat=g_hat_inv,
+            w_inv_face=w_inv_face_new,
+            scale=1.0 / self.scale,
+            dtype=None,
+        )
+        return op.astype(self.dtype) if self.dtype is not None else op
+
     def to_dense(self, chunk_size: int = 1024) -> Array:
-        """Materialize the dense ``(n_surf, n_surf)`` surface Schur matrix ``S``."""
+        """Materialize the dense ``(n_obs, n_src)`` surface matrix ``S``."""
         g_p = self.g_plane()
-        dof_coords = jnp.where(self.free_face)
-        n_surf = int(dof_coords[0].shape[0])
         n_tan = len(self.tan_ext_shape)
         tan_phys_shape = self.free_face.shape[:-1]
-        comp_arr = dof_coords[-1]
 
-        S = jnp.zeros((n_surf, n_surf), dtype=jnp.float64)
-        for i in range(len(self.components)):
-            idx_a = jnp.where(comp_arr == i)[0]
-            if idx_a.size == 0:
-                continue
-            coords_a = [dof_coords[k][idx_a] for k in range(n_tan)]
-            w_a = self.w_inv_face[tuple(coords_a) + (i,)]
-            tan_imgs_a = [
-                [
-                    (idx.astype(jnp.int32), w)
-                    for idx, w in _images_1d(
-                        coords_a[k],
-                        tan_phys_shape[k],
-                        self.tan_ext_shape[k],
-                        self.tan_ext_kinds[i][k],
-                    )
-                ]
-                for k in range(n_tan)
-            ]
-
-            for j in range(len(self.components)):
-                idx_b = jnp.where(comp_arr == j)[0]
-                if idx_b.size == 0:
+        def _build_comp_data(mask: Array, w_inv: Array):
+            dof_coords = jnp.where(mask)
+            n_dofs = int(dof_coords[0].shape[0])
+            comp_arr = dof_coords[-1]
+            data = {}
+            for i in range(len(self.components)):
+                idx = jnp.where(comp_arr == i)[0]
+                if idx.size == 0:
                     continue
-                coords_b = [dof_coords[k][idx_b] for k in range(n_tan)]
-                w_b = self.w_inv_face[tuple(coords_b) + (j,)]
-                tan_imgs_b = [
+                coords = [dof_coords[k][idx] for k in range(n_tan)]
+                w = w_inv[tuple(coords) + (i,)]
+                tan_imgs = [
                     [
-                        (idx.astype(jnp.int32), w)
-                        for idx, w in _images_1d(
-                            coords_b[k],
-                            tan_phys_shape[k],
+                        (im_idx.astype(jnp.int32), im_w)
+                        for im_idx, im_w in images_1d(
+                            coords[k],
+                            tan_phys_shape[k] - 1,
                             self.tan_ext_shape[k],
-                            self.tan_ext_kinds[j][k],
+                            self.tan_ext_kinds[i][k],
                         )
                     ]
                     for k in range(n_tan)
                 ]
+                data[i] = (idx, w, tan_imgs)
+            return n_dofs, data
 
+        n_obs, comp_obs = _build_comp_data(self.free_face, self.w_inv_face)
+        if self.free_face_src is None:
+            n_src, comp_src = n_obs, comp_obs
+        else:
+            w_inv_in = (
+                self.w_inv_face if self.w_inv_face_src is None else self.w_inv_face_src
+            )
+            n_src, comp_src = _build_comp_data(self.free_face_src, w_inv_in)
+
+        S = jnp.zeros((n_obs, n_src), dtype=jnp.float64)
+        for i, (idx_a, w_a, tan_imgs_a) in comp_obs.items():
+            for j, (idx_b, w_b, tan_imgs_b) in comp_src.items():
                 g_ij = g_p[..., i, j]
-                combos = [()]
-                for k in range(n_tan):
-                    combos = [
-                        prev + ((ia, wa), (ib, wb))
-                        for prev in combos
-                        for (ia, wa) in tan_imgs_a[k]
-                        for (ib, wb) in tan_imgs_b[k]
-                    ]
+                combos = list(
+                    itertools.product(
+                        *(
+                            itertools.product(a, b)
+                            for a, b in zip(tan_imgs_a, tan_imgs_b)
+                        )
+                    )
+                )
 
                 n_a, n_b = int(idx_a.size), int(idx_b.size)
                 is_contiguous = (
                     int(idx_a[0]) == 0
                     and int(idx_b[0]) == 0
-                    and n_a == n_surf
-                    and n_b == n_surf
+                    and n_a == n_obs
+                    and n_b == n_src
                 )
 
-                def _eval_chunk(start: Array, length: int) -> Array:
+                def _eval_chunk(start: Array | int, length: int) -> Array:
                     blk = jnp.zeros((length, n_b), dtype=jnp.float64)
                     for combo in combos:
                         deltas = []
                         wt = jnp.ones((length, n_b), dtype=jnp.float64)
-                        for k in range(n_tan):
-                            (ia, wa), (ib, wb) = combo[2 * k], combo[2 * k + 1]
+                        for k, ((ia, wa), (ib, wb)) in enumerate(combo):
                             ia_c = jax.lax.dynamic_slice(ia, (start,), (length,))
                             wa_c = jax.lax.dynamic_slice(wa, (start,), (length,))
                             deltas.append(
@@ -611,33 +682,26 @@ class SurfaceGreenOperator:
 
                 @jax.jit
                 def _fill_chunks(S_mat: Array) -> Array:
+                    def _write(mat: Array, start: Array | int, length: int) -> Array:
+                        rows = _eval_chunk(start, length)
+                        if is_contiguous:
+                            return jax.lax.dynamic_update_slice(mat, rows, (start, 0))
+                        row_idx = jax.lax.dynamic_slice(idx_a, (start,), (length,))
+                        return mat.at[jnp.ix_(row_idx, idx_b)].set(rows)
+
                     n_full = n_a // chunk_size
                     if n_full > 0:
-
-                        def body(c_idx, mat):
-                            start = c_idx * chunk_size
-                            rows = _eval_chunk(start, chunk_size)
-                            if is_contiguous:
-                                return jax.lax.dynamic_update_slice(
-                                    mat, rows, (start, 0)
-                                )
-                            row_idx = jax.lax.dynamic_slice(
-                                idx_a, (start,), (chunk_size,)
-                            )
-                            return mat.at[jnp.ix_(row_idx, idx_b)].set(rows)
-
-                        S_mat = jax.lax.fori_loop(0, n_full, body, S_mat)
+                        S_mat = jax.lax.fori_loop(
+                            0,
+                            n_full,
+                            lambda c_idx, mat: _write(
+                                mat, c_idx * chunk_size, chunk_size
+                            ),
+                            S_mat,
+                        )
                     rem = n_a - n_full * chunk_size
                     if rem > 0:
-                        start = n_full * chunk_size
-                        rows = _eval_chunk(start, rem)
-                        if is_contiguous:
-                            S_mat = jax.lax.dynamic_update_slice(
-                                S_mat, rows, (start, 0)
-                            )
-                        else:
-                            row_idx = jax.lax.dynamic_slice(idx_a, (start,), (rem,))
-                            S_mat = S_mat.at[jnp.ix_(row_idx, idx_b)].set(rows)
+                        S_mat = _write(S_mat, n_full * chunk_size, rem)
                     return S_mat
 
                 S = _fill_chunks(S)
@@ -652,59 +716,110 @@ class SurfaceGreenOperator:
         side: Literal["min", "max"] = "min",
         plane_idx: int | None = None,
         components: tuple[int, ...] | None = None,
+        obs_plane_idx: int | None = None,
+        dtype: DTypeLike | None = None,
     ) -> "SurfaceGreenOperator":
-        """1-IFFT collapse of a homogeneous ``BulkGreenOperator`` onto a face or internal plane."""
+        """Fourier-space collapse of a homogeneous ``BulkGreenOperator`` onto a plane pair.
+
+        When ``obs_plane_idx`` is provided and differs from the source plane
+        ``plane_idx``, returns the cross-plane transfer operator
+        ``S_{obs,src} = B_obs G B_src^T`` mapping nodal force on ``plane_idx``
+        to displacement on ``obs_plane_idx``. Maps discrete nodal force ``f -> u``
+        (matching ``BulkGreenOperator`` and ``SurfaceWoodburyPreconditioner``).
+        """
         V = G_bulk.solution_space
         sp = V.space
         ndim = sp.dim
         ax_idx = _resolve_axis(axis, ndim)
-        if plane_idx is None:
-            plane_idx = 0 if side == "min" else (V.node_shape[ax_idx] - 1)
+        src_idx = (
+            (0 if side == "min" else (V.node_shape[ax_idx] - 1))
+            if plane_idx is None
+            else plane_idx
+        )
+        obs_idx = src_idx if obs_plane_idx is None else obs_plane_idx
         if components is None:
             components = tuple(range(V.nb_components))
 
         tan_axes = [d for d in range(ndim) if d != ax_idx]
         ext_shape = sp.extended_shape
         tan_ext_shape = tuple(ext_shape[d] for d in tan_axes)
-        free_face, w_inv_face, tan_ext_kinds = _extract_face_metadata(
-            V, ax_idx, plane_idx, components
+        free_obs, w_inv_obs, tan_ext_kinds = _extract_face_metadata(
+            V, ax_idx, obs_idx, components
         )
+        if obs_idx == src_idx:
+            free_src, w_inv_src = None, None
+        else:
+            free_src, w_inv_src, _ = _extract_face_metadata(
+                V, ax_idx, src_idx, components
+            )
 
-        tan_rfft_shape = tan_ext_shape[:-1] + (tan_ext_shape[-1] // 2 + 1,)
+        rfft_last = tan_ext_shape[-1] // 2 + 1
+        tan_rfft_shape = tan_ext_shape[:-1] + (rfft_last,)
         n_comp = len(components)
         g_hat = jnp.zeros((*tan_rfft_shape, n_comp, n_comp), dtype=jnp.complex128)
-        norm_imgs = [
-            V.axis_images_1d(jnp.asarray([plane_idx]), ax_idx, c) for c in components
+        norm_imgs_obs = [
+            V.axis_images_1d(jnp.asarray([obs_idx]), ax_idx, c) for c in components
         ]
+        norm_imgs_src = (
+            norm_imgs_obs
+            if obs_idx == src_idx
+            else [
+                V.axis_images_1d(jnp.asarray([src_idx]), ax_idx, c) for c in components
+            ]
+        )
+
+        N_n = ext_shape[ax_idx]
+        k_n = jnp.arange(N_n, dtype=jnp.float64)
+        mid_end = (N_n + 1) // 2
+        neg_tan_idx = [(-jnp.arange(n_t)) % n_t for n_t in tan_ext_shape]
+
+        @jax.jit
+        def _collapse(col_ab: Array, phi: Array) -> Array:
+            col_c = col_ab.astype(jnp.complex128)
+            is_full_fft = col_c.shape[:ndim] == ext_shape
+            if not is_full_fft and ax_idx == ndim - 1:
+                dc = col_c[..., 0] * phi[0]
+                if N_n % 2 == 0:
+                    dc = dc + col_c[..., N_n // 2] * phi[N_n // 2]
+                mid = jnp.tensordot(
+                    col_c[..., 1:mid_end], phi[1:mid_end], axes=([-1], [0])
+                )
+                mid_neg = mid
+                for k_t, idx_neg in enumerate(neg_tan_idx):
+                    mid_neg = jnp.take(mid_neg, idx_neg, axis=k_t)
+                return (dc + mid + jnp.conj(mid_neg))[..., :rfft_last]
+            if is_full_fft:
+                sl = [slice(None)] * ndim
+                sl[tan_axes[-1]] = slice(0, rfft_last)
+                return jnp.tensordot(col_c[tuple(sl)], phi, axes=([ax_idx], [0]))
+            return jnp.tensordot(col_c, phi, axes=([ax_idx], [0]))
 
         for j, b in enumerate(components):
             col_b = G_bulk.symbol_column(b)
-            is_full_fft = col_b.shape[:ndim] == ext_shape
             for i, a in enumerate(components):
-                col_ab = col_b[..., a].astype(jnp.complex128)
-                if is_full_fft:
-                    g_ab = jnp.fft.ifftn(col_ab, s=ext_shape).real
-                else:
-                    g_ab = jnp.fft.irfftn(col_ab, s=ext_shape)
-
-                g_plane = jnp.zeros(tan_ext_shape, dtype=jnp.float64)
-                for ia_n, wa_n in norm_imgs[i]:
-                    for ib_n, wb_n in norm_imgs[j]:
-                        dn = int((ia_n[0] - ib_n[0]) % ext_shape[ax_idx])
+                phi = jnp.zeros(N_n, dtype=jnp.complex128)
+                for ia_n, wa_n in norm_imgs_obs[i]:
+                    for ib_n, wb_n in norm_imgs_src[j]:
+                        dn = int((ia_n[0] - ib_n[0]) % N_n)
                         wn = float(wa_n[0] * wb_n[0])
-                        g_plane = g_plane + wn * jnp.take(g_ab, dn, axis=ax_idx)
+                        phi = phi + (wn / N_n) * jnp.exp(
+                            2j * jnp.pi * k_n * dn / N_n
+                        )
+                g_hat = g_hat.at[..., i, j].set(_collapse(col_b[..., a], phi))
 
-                g_hat = g_hat.at[..., i, j].set(jnp.fft.rfftn(g_plane))
-
-        return cls(
+        op = cls(
             g_hat=g_hat,
-            free_face=free_face,
-            w_inv_face=w_inv_face,
+            free_face=free_obs,
+            w_inv_face=w_inv_obs,
             scale=G_bulk.scale,
             tan_ext_shape=tan_ext_shape,
             tan_ext_kinds=tan_ext_kinds,
             components=components,
+            free_face_src=free_src,
+            w_inv_face_src=w_inv_src,
         )
+        target_dtype = G_bulk.dtype if dtype is None else dtype
+        return op.astype(target_dtype) if target_dtype is not None else op
 
     @classmethod
     def from_surface_solve(
@@ -716,10 +831,22 @@ class SurfaceGreenOperator:
         plane_idx: int | None = None,
         components: tuple[int, ...] | None = None,
         zero_mean: bool = False,
-    ) -> "SurfaceGreenOperator":
+        obs_plane_idx: int | tuple[int, ...] | None = None,
+        dtype: DTypeLike | None = None,
+    ) -> "SurfaceGreenOperator | tuple[SurfaceGreenOperator, ...]":
         """Extract ``g_hat`` via ``d`` surface-impulse solves (for layered/graded or traction-free slabs).
 
-        Requires all tangential axes to be periodic.
+        Requires all tangential axes to be periodic. Exactness requires tangential
+        translation invariance of the material/operator (not just periodic
+        tangential BCs); for in-plane heterogeneous microstructures this yields a
+        phase-pinned effective kernel. Maps discrete nodal force ``f -> u``
+        (matching ``BulkGreenOperator`` and ``SurfaceWoodburyPreconditioner``).
+
+        When ``obs_plane_idx`` is an ``int``, returns the cross-plane transfer
+        operator from ``plane_idx`` to ``obs_plane_idx``. When ``obs_plane_idx``
+        is a tuple of plane indices, extracts all requested planes from the
+        **same** ``d`` 3D solves (zero extra solves) and returns a tuple of
+        :class:`SurfaceGreenOperator` instances.
         """
         sp = V.space
         ndim = sp.dim
@@ -736,14 +863,24 @@ class SurfaceGreenOperator:
         if components is None:
             components = tuple(range(V.nb_components))
 
+        return_tuple = isinstance(obs_plane_idx, tuple)
+        obs_list = (
+            (plane_idx,)
+            if obs_plane_idx is None
+            else (obs_plane_idx if return_tuple else (obs_plane_idx,))
+        )
+
         tan_ext_shape = tuple(sp.shape[d] for d in tan_axes)
-        free_face, _, _ = _extract_face_metadata(V, ax_idx, plane_idx, components)
-        w_inv_face = jnp.ones_like(free_face, dtype=jnp.float64)
+        free_src, _, _ = _extract_face_metadata(V, ax_idx, plane_idx, components)
+        w_inv_src = jnp.ones_like(free_src, dtype=jnp.float64)
         tan_ext_kinds = tuple((None,) * len(tan_axes) for _ in components)
 
         tan_rfft_shape = tan_ext_shape[:-1] + (tan_ext_shape[-1] // 2 + 1,)
         n_comp = len(components)
-        g_hat = jnp.zeros((*tan_rfft_shape, n_comp, n_comp), dtype=jnp.complex128)
+        g_hats = [
+            jnp.zeros((*tan_rfft_shape, n_comp, n_comp), dtype=jnp.complex128)
+            for _ in obs_list
+        ]
         n_tan_nodes = int(jnp.prod(jnp.asarray(tan_ext_shape)))
 
         for j, b in enumerate(components):
@@ -759,19 +896,57 @@ class SurfaceGreenOperator:
             f = f.at[tuple(impulse_idx)].add(1.0)
 
             u = solve_fn(f)
-            for i, a in enumerate(components):
-                u_face_a = jnp.take(u[..., a], plane_idx, axis=ax_idx)
-                g_hat = g_hat.at[..., i, j].set(jnp.fft.rfftn(u_face_a))
+            for m, obs_idx in enumerate(obs_list):
+                for i, a in enumerate(components):
+                    u_face_a = jnp.take(u[..., a], obs_idx, axis=ax_idx)
+                    g_hats[m] = g_hats[m].at[..., i, j].set(jnp.fft.rfftn(u_face_a))
 
-        return cls(
+        ops = []
+        for obs_idx, g_hat in zip(obs_list, g_hats):
+            free_obs, _, _ = _extract_face_metadata(V, ax_idx, obs_idx, components)
+            op = cls(
+                g_hat=g_hat,
+                free_face=free_obs,
+                w_inv_face=jnp.ones_like(free_obs, dtype=jnp.float64),
+                scale=1.0,
+                tan_ext_shape=tan_ext_shape,
+                tan_ext_kinds=tan_ext_kinds,
+                components=components,
+                free_face_src=None if obs_idx == plane_idx else free_src,
+                w_inv_face_src=None if obs_idx == plane_idx else w_inv_src,
+            )
+            ops.append(op.astype(dtype) if dtype is not None else op)
+
+        return tuple(ops) if return_tuple else ops[0]
+
+    @classmethod
+    def _from_analytic_g_hat(
+        cls,
+        g_hat: Array,
+        tan_ext_shape: tuple[int, ...],
+        free_face: Array | None,
+        w_inv_face: Array | None,
+        tan_ext_kinds: tuple[tuple[ExtensionKind | None, ...], ...],
+        components: tuple[int, ...],
+        scale: float,
+        dtype: DTypeLike | None,
+    ) -> "SurfaceGreenOperator":
+        if free_face is None:
+            n_comp = g_hat.shape[-1]
+            free_face = jnp.ones((*tan_ext_shape, n_comp), dtype=bool)
+            w_inv_face = jnp.ones((*tan_ext_shape, n_comp), dtype=jnp.float64)
+            tan_ext_kinds = tuple((None,) * len(tan_ext_shape) for _ in range(n_comp))
+            components = tuple(range(n_comp))
+        op = cls(
             g_hat=g_hat,
             free_face=free_face,
             w_inv_face=w_inv_face,
-            scale=1.0,
+            scale=scale,
             tan_ext_shape=tan_ext_shape,
             tan_ext_kinds=tan_ext_kinds,
             components=components,
         )
+        return op.astype(dtype) if dtype is not None else op
 
     @classmethod
     def from_symbol(
@@ -782,11 +957,26 @@ class SurfaceGreenOperator:
         side: Literal["min", "max"] = "min",
         plane_idx: int | None = None,
         components: tuple[int, ...] | None = None,
+        nodal: bool = False,
+        dtype: DTypeLike | None = None,
     ) -> "SurfaceGreenOperator":
-        """Build from an analytical Fourier symbol ``G_hat(xi_tan)``."""
-        tan_ext_shape, tan_lengths, free_face, w_inv_face, tan_ext_kinds, components = (
-            _resolve_analytic_domain(space_or_V, axis, side, plane_idx, components)
-        )
+        """Build from an analytical Fourier symbol ``G_hat(xi_tan)``.
+
+        By default (``nodal=False``), the operator maps continuum traction/density
+        ``p -> u`` with ``g_hat = symbol_fn(xi_tan)``. With ``nodal=True``, ``g_hat``
+        is divided by the tangential cell area so the operator maps discrete nodal
+        force ``f = p * cell_area -> u`` (compatible with ``from_bulk``,
+        ``from_surface_solve``, and ``SurfaceWoodburyPreconditioner``).
+        """
+        (
+            tan_ext_shape,
+            tan_lengths,
+            free_face,
+            w_inv_face,
+            tan_ext_kinds,
+            components,
+            scale,
+        ) = _resolve_analytic_domain(space_or_V, axis, side, plane_idx, components)
         grids_1d = [
             2.0
             * jnp.pi
@@ -803,21 +993,18 @@ class SurfaceGreenOperator:
         if g_hat.ndim == len(rfft_shape):
             g_hat = g_hat[..., None, None]
 
-        if free_face is None:
-            n_comp = g_hat.shape[-1]
-            free_face = jnp.ones((*tan_ext_shape, n_comp), dtype=bool)
-            w_inv_face = jnp.ones((*tan_ext_shape, n_comp), dtype=jnp.float64)
-            tan_ext_kinds = tuple((None,) * len(tan_ext_shape) for _ in range(n_comp))
-            components = tuple(range(n_comp))
+        if nodal:
+            g_hat = g_hat / math.prod(L / n for n, L in zip(tan_ext_shape, tan_lengths))
 
-        return cls(
-            g_hat=g_hat,
-            free_face=free_face,
-            w_inv_face=w_inv_face,
-            scale=1.0,
-            tan_ext_shape=tan_ext_shape,
-            tan_ext_kinds=tan_ext_kinds,
-            components=components,
+        return cls._from_analytic_g_hat(
+            g_hat,
+            tan_ext_shape,
+            free_face,
+            w_inv_face,
+            tan_ext_kinds,
+            components,
+            scale,
+            dtype,
         )
 
     @classmethod
@@ -829,43 +1016,53 @@ class SurfaceGreenOperator:
         side: Literal["min", "max"] = "min",
         plane_idx: int | None = None,
         components: tuple[int, ...] | None = None,
+        nodal: bool = False,
+        dtype: DTypeLike | None = None,
     ) -> "SurfaceGreenOperator":
-        """Build from an analytical real-space kernel ``G(dx_tan)`` on minimum-image offsets."""
-        tan_ext_shape, tan_lengths, free_face, w_inv_face, tan_ext_kinds, components = (
-            _resolve_analytic_domain(space_or_V, axis, side, plane_idx, components)
-        )
+        """Build from an analytical real-space kernel ``G(dx_tan)`` on minimum-image offsets.
+
+        By default (``nodal=False``), the operator maps continuum traction/density
+        ``p -> u``. With ``nodal=True``, the kernel is not multiplied by the
+        tangential cell area so the operator maps discrete nodal force
+        ``f = p * cell_area -> u`` (compatible with ``from_bulk``,
+        ``from_surface_solve``, and ``SurfaceWoodburyPreconditioner``).
+        """
+        (
+            tan_ext_shape,
+            tan_lengths,
+            free_face,
+            w_inv_face,
+            tan_ext_kinds,
+            components,
+            scale,
+        ) = _resolve_analytic_domain(space_or_V, axis, side, plane_idx, components)
         axes_1d = []
-        cell_area = 1.0
         for n, L in zip(tan_ext_shape, tan_lengths):
             h = L / n
-            cell_area *= h
             idx = jnp.arange(n, dtype=jnp.float64)
-            signed = jnp.where(idx <= n // 2, idx, idx - n) * h
-            axes_1d.append(signed)
+            axes_1d.append(jnp.where(idx <= n // 2, idx, idx - n) * h)
 
         dx_tan = tuple(jnp.meshgrid(*axes_1d, indexing="ij"))
-        g_real = jnp.asarray(kernel_fn(dx_tan), dtype=jnp.float64) * cell_area
+        g_real = jnp.asarray(kernel_fn(dx_tan), dtype=jnp.float64)
+        if not nodal:
+            g_real = g_real * math.prod(
+                L / n for n, L in zip(tan_ext_shape, tan_lengths)
+            )
         if g_real.ndim == len(tan_ext_shape):
             g_real = g_real[..., None, None]
 
         tan_axes = tuple(range(len(tan_ext_shape)))
         g_hat = jnp.fft.rfftn(g_real, axes=tan_axes).astype(jnp.complex128)
 
-        if free_face is None:
-            n_comp = g_hat.shape[-1]
-            free_face = jnp.ones((*tan_ext_shape, n_comp), dtype=bool)
-            w_inv_face = jnp.ones((*tan_ext_shape, n_comp), dtype=jnp.float64)
-            tan_ext_kinds = tuple((None,) * len(tan_ext_shape) for _ in range(n_comp))
-            components = tuple(range(n_comp))
-
-        return cls(
-            g_hat=g_hat,
-            free_face=free_face,
-            w_inv_face=w_inv_face,
-            scale=1.0,
-            tan_ext_shape=tan_ext_shape,
-            tan_ext_kinds=tan_ext_kinds,
-            components=components,
+        return cls._from_analytic_g_hat(
+            g_hat,
+            tan_ext_shape,
+            free_face,
+            w_inv_face,
+            tan_ext_kinds,
+            components,
+            scale,
+            dtype,
         )
 
 
@@ -886,6 +1083,7 @@ def _resolve_analytic_domain(
             None,
             (),
             (),
+            1.0,
         )
 
     V = space_or_V
@@ -903,7 +1101,32 @@ def _resolve_analytic_domain(
     tan_lengths = tuple(
         (2.0 if d in sp.non_periodic_axes else 1.0) * sp.lengths[d] for d in tan_axes
     )
-    free_face, w_inv_face, tan_ext_kinds = _extract_face_metadata(
+    free_face, _, tan_ext_kinds = _extract_face_metadata(
         V, ax_idx, plane_idx, components
     )
-    return tan_ext_shape, tan_lengths, free_face, w_inv_face, tan_ext_kinds, components
+
+    n_tan = len(tan_axes)
+    tan_phys_shape = tuple(V.node_shape[d] for d in tan_axes)
+    w_inv_faces = []
+    for c in components:
+        w_inv_c = jnp.ones(tan_phys_shape, dtype=jnp.float64)
+        for k, d in enumerate(tan_axes):
+            if d in sp.non_periodic_axes:
+                w_1d = weights_1d(V.node_shape[d], V.get_channel_bc(c, d))
+                w_inv_1d = jnp.where(w_1d > 0.0, 1.0 / w_1d, 0.0)
+                shape_b = [1] * n_tan
+                shape_b[k] = V.node_shape[d]
+                w_inv_c = w_inv_c * w_inv_1d.reshape(shape_b)
+        w_inv_faces.append(w_inv_c)
+    w_inv_face = jnp.stack(w_inv_faces, axis=-1)
+    scale = float(2 ** sum(d in sp.non_periodic_axes for d in tan_axes))
+
+    return (
+        tan_ext_shape,
+        tan_lengths,
+        free_face,
+        w_inv_face,
+        tan_ext_kinds,
+        components,
+        scale,
+    )
